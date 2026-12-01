@@ -488,6 +488,61 @@ colours it draws them in — the same key as the map's, which is the point of
 handing the project's palette to the profiler — then the line categories it
 meets, then the attitudes.
 
+**The exaggeration is set on the section's own window**, in the box above the
+panels, because it changes nothing but the picture and is set while looking at
+the picture. The panels grow taller with it rather than narrower — at one, a
+60 km section is a strip — and the scroll area deals with the height. It is a
+habit, remembered like the count and the spacing. Beside it, `Explode` takes
+one profile of the bundle (or double-click its panel) into a window of its own:
+the whole height, the matplotlib zoom and save, and an exaggeration of its own.
+It is a snapshot of the bundle as it stood, so several can stay open side by
+side while the section goes on being dragged.
+
+**The elevation is fitted to the section once the hand stops.** While a line
+is dragged its panel holds the whole DEM's range, because the hand may take it
+anywhere on the map and a panel that rescaled under it would jitter. The
+bundle drawn on release, and an exploded profile, get their own relief padded
+by a tenth (at least 50 m) and rounded to 50 m. Over a regional DEM reaching
+2250 m, a section through hills between 300 and 900 m otherwise used a third
+of every panel. The panels are rebuilt only when the relief leaves that window
+or shrinks to well under it, so a release a few metres from the last keeps them.
+
+**The units in the section's legend are switches, the map's switches.** Click
+a name to take the unit out of the section and off the map: it stays listed,
+greyed, as the way back. Click its swatch to pick another colour for both. The
+state is the layer's (`VectorSource.hidden` and `colors`), so a unit switched
+from the map's legend leaves the section too, and an exploded profile follows.
+A switched-off unit is drawn in no colour, which leaves the grey topography
+under it. Hold the cursor on the surface over a coloured stretch and a tooltip
+names the body, its layer, and where it runs along the profile. The lookup
+uses the intersections, not the artists: a sheet crossed by a bundle is
+thousands of `Line2D`s, but a unit is just a run of distances along a profile.
+The section's legend lists every unit crossed; it scrolls rather than cuts.
+
+**The map's legend does the same, from a right click.** Left click switches a
+category; right click opens *Hide/Show*, *Change colour...* and *Restore
+original colour*, for any unit on the map and not only the ones a section
+crosses. A layer with more than twelve categories is folded under a
+`+N more ... (click to list)` entry, which opens the full list and folds it
+back; a long list goes to more columns rather than running off the figure.
+
+**Colours picked by hand and units switched off are kept between runs**, in
+gSurf's settings (`palettes`), per file, layer and category field. Both go over
+what the QGIS project says: a unit recoloured in gSurf keeps its colour when the
+renderer is edited later, while every unit nobody recoloured still follows the
+project. *Restore original colour* gives a unit back the project's colour (or
+the wheel's) and forgets the one picked. What is off is kept as the whole set,
+so a layer left with everything on reopens with everything on.
+
+**A bundle that fails says so beside the panels.** It used to leave the one
+profile of the drag on screen and put the reason in the map's status bar, where
+the next message overwrote it: a bundle of three drawing one, now and then and
+for no visible reason. The reason itself was geogst's: a polygon vertex a
+couple of centimetres off a side profile — which, on a long section over a CARG
+sheet, some vertex always is — was accepted by the intersection and refused by
+the distance along the profile, at a fixed centimetre. That tolerance now grows
+with the profile's length.
+
 **What is remembered divides into habits and places.** A section is arrived at
 rather than specified: you drag until it crosses the thing you are after, and
 closing the window used to throw that away and come up west-to-east through the
@@ -504,8 +559,9 @@ and it wants a name, a directory beside the data, and whatever the rest of the
 work is versioned with — so the same payload goes out as a small indented JSON,
 diffable, one line per number. `Open section...` (Ctrl+O) puts it back.
 
-What is in it is the two ends, the count, the spacing and the reach — not the
-profiles. A section is recomputed from those in a quarter of a second, and
+What is in it is the two ends, the count, the spacing, the reach and the
+exaggeration — not the profiles. A section is recomputed from those in a
+quarter of a second, and
 storing the derived half would be storing the part that goes wrong the moment
 the DEM underneath is improved.
 

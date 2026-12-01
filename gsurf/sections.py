@@ -58,6 +58,12 @@ BUNDLE_RANGE = (1, 41)
 OFFSET_RANGE = (10.0, 20000.0)
 REACH_RANGE = (0.0, 50000.0)
 
+# How much taller than wide a metre of the section is drawn. A tenth is a
+# section flattened to show a long transect's shape; fifty is past anything a
+# figure is drawn at, and the boxes are kept from that rather than from what
+# looks right, which is the reader's call.
+EXAGGERATION_RANGE = (0.1, 50.0)
+
 # The first key of the file, and the reason a mistyped name is refused instead
 # of half-read. Any JSON at all parses; this says the parsed thing was meant to
 # be a section.
@@ -131,7 +137,7 @@ def payload(state, crs=None, when=None):
     # In the order the tool thinks about them: where the line is, how wide the
     # bundle is, how far a measurement reaches, and then the view -- which is
     # the one thing in here that is about looking rather than about the section.
-    for key in ("trace", "profiles", "offset", "reach", "extent", "legend"):
+    for key in ("trace", "profiles", "offset", "reach", "exaggeration", "extent", "legend"):
         if key in state:
             out[key] = state[key]
 
@@ -258,6 +264,7 @@ def open_onto(content, session):
         ("profiles", "The count"),
         ("offset", "The spacing"),
         ("reach", "The reach"),
+        ("exaggeration", "The vertical exaggeration"),
     ):
         if key in content and key not in kept:
             notes.append(
@@ -361,6 +368,18 @@ def _habits(state):
 
     if isinstance(offset, (int, float)) and _within(offset, OFFSET_RANGE):
         kept["offset"] = float(offset)
+
+    # A way of looking rather than of working, but it travels the same way: a
+    # long transect is read at the same exaggeration over the next DEM too.
+    # `bool` is an int to Python and a True here is nobody's exaggeration.
+    exaggeration = state.get("exaggeration")
+
+    if (
+        isinstance(exaggeration, (int, float))
+        and not isinstance(exaggeration, bool)
+        and _within(exaggeration, EXAGGERATION_RANGE)
+    ):
+        kept["exaggeration"] = float(exaggeration)
 
     # None is a value here and the one the box calls "whole trace", so it is
     # kept as it comes; a zero is not, the box reading that as the whole trace

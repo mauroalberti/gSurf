@@ -66,6 +66,7 @@ from time import perf_counter
 
 import numpy as np
 from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg
+from matplotlib.backends.backend_qtagg import NavigationToolbar2QT
 from matplotlib.lines import Line2D
 from PyQt6 import QtCore, QtGui, QtWidgets
 
@@ -79,6 +80,7 @@ from gsurf.mapview import LegendControls, MapView, fit_to_screen
 # and a bound enforced at one of them only is not a bound. See `gsurf.sections`.
 from gsurf.sections import (
     BUNDLE_RANGE,
+    EXAGGERATION_RANGE,
     OFFSET_RANGE,
     REACH_RANGE,
     STATE_KEY,
@@ -107,6 +109,39 @@ OFFSET_DEFAULT = 500.0
 MAX_DEFAULT_LENGTH = 10000.0
 
 PANEL_MIN_PX = 130
+
+# How tall a panel is let grow to hold a section at the exaggeration asked for.
+# A panel is as tall as its box needs -- the window's width times the section's
+# height over its length, times the exaggeration -- so that raising the number
+# makes the section taller rather than narrower; past this it is narrower
+# instead, which is what an exaggeration of forty on a short section deserves.
+PANEL_MAX_PX = 700
+
+# And how short, for a section whose box is a strip at the exaggeration asked
+# for: low enough that a bundle of flat panels is not mostly white between
+# them, high enough for the tick labels and the profile number.
+PANEL_FLOOR_PX = 80
+
+# The share of the canvas width the panels' boxes get: matplotlib's own
+# subplot margins, which `ProfilesView` leaves as they are.
+PANEL_BOX_WIDTH = 0.775
+
+# And the share of its height the panels' cells get, the rest being the
+# margin above them and the distance axis below: matplotlib's default top and
+# bottom, 0.88 and 0.11.
+PANEL_GRID_SHARE = 0.77
+
+# What a section is drawn at when nothing says otherwise. One, because it is
+# the only number that is not a choice; a 60 km transect wants five or ten and
+# the box beside the panels is where that is said.
+EXAGGERATION_DEFAULT = 1.0
+
+# How near the topography the cursor has to be, in pixels, for the section to
+# say which body it is over. The coloured stretch is drawn on the surface, so
+# the surface is what the hand points at; a few pixels either way is a hand,
+# and further than that is the air or the ground under the section, about
+# which the map's polygons say nothing.
+HOVER_PX = 8
 PANEL_WIDTH_PX = 430
 
 # What the attitude cell of a trace that has none says. A word rather than a
@@ -145,6 +180,20 @@ SETTINGS_NAME = "sections"
 # map still has air over it, and the decimated minimum still has floor under it.
 Z_MARGIN = 200.0
 
+# The bundle, drawn once the hand has stopped, is fitted to its own relief
+# instead: a section over hills between 300 and 900 m on a DEM that reaches
+# 2250 used the bottom third of every panel and left the rest to air. Padded
+# by a tenth of the relief, at least this much, and rounded out to whole steps
+# of it, so that a release a few metres from the last one finds the same
+# window and keeps its panels.
+SECTION_Z_PAD = 50.0
+
+# How much of its window a bundle's relief may shrink to before the panels are
+# rebuilt to a tighter one. The window is rebuilt at once when the relief no
+# longer fits in it; this is the other side of that, and it is loose for the
+# reason the length is -- a rebuild is new panels and a new background.
+SECTION_Z_FILL = 0.6
+
 # The backdrop roles that become section geometry; points are drawn on the map
 # but there is nothing to cross a section with. The single-part shapely type
 # each one converts from is `VectorSource.GEOMETRY_SUFFIX`, which says the same
@@ -172,7 +221,7 @@ class SectionCanvas(QtWidgets.QWidget):
     garbage collector.
     """
 
-    def __init__(self, view, parent=None):
+    def __init__(self, view, panel_px=PANEL_MIN_PX, parent=None):
         super().__init__(parent)
 
         self.view = view
@@ -188,13 +237,21 @@ class SectionCanvas(QtWidgets.QWidget):
         # Asking for the height outright and letting the scroll area deal with
         # it is what keeps the map from being squeezed to nothing by a dock
         # whose size hint came from the figure.
-        self.canvas.setMinimumHeight(PANEL_MIN_PX * max(1, len(view.axes)))
+        #
+        # Fixed and not a minimum: the panels' boxes keep the exaggeration as
+        # their aspect, so a canvas stretched to fill a taller window gave
+        # them nothing but taller cells -- the same strips, further apart. The
+        # cells are matplotlib's share of the figure, and what is left of the
+        # window is left below the panels.
+        cells = int(panel_px) * max(1, len(view.axes))
+        self.canvas.setFixedHeight(int(cells / PANEL_GRID_SHARE))
 
         self.canvas.mpl_connect("draw_event", self._on_draw)
 
         layout = QtWidgets.QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.addWidget(self.canvas)
+        layout.addStretch(1)
 
     def _mark_animated(self):
         """Takes the artists that carry data out of the normal draw."""
@@ -229,6 +286,20 @@ class SectionCanvas(QtWidgets.QWidget):
         self.canvas.flush_events()
 
 
+class ClickableLabel(QtWidgets.QLabel):
+    """A label that says when it is clicked, which a QLabel does not."""
+
+    clicked = QtCore.pyqtSignal()
+
+    def mousePressEvent(self, event):
+        if event.button() == QtCore.Qt.MouseButton.LeftButton:
+            self.clicked.emit()
+            event.accept()
+            return
+
+        super().mousePressEvent(event)
+
+
 class SectionLegend(QtWidgets.QScrollArea):
     """
     What the colours in the panels stand for, for the section now drawn.
@@ -237,9 +308,15 @@ class SectionLegend(QtWidgets.QScrollArea):
     in it, in the project's order, each entry a click that takes what it names
     off the map -- and it answers "what is around here". A section asks the
     narrower question, "what does this line go through", so this one lists what
-    the profiles actually cross and nothing else. It switches nothing: a panel
-    is redrawn from the intersections, and the library takes the palette as
-    given.
+    the profiles actually cross and nothing else.
+
+    Its units are switches all the same, and the same switches as the map's:
+    a name clicked takes the unit out of the section and off the map, and
+    the swatch asks for another colour for both. The state is the layer's
+    (`VectorSource.hidden` and `colors`), so neither legend holds a copy to
+    fall out of step with the other, and a unit switched off stays listed
+    here, greyed, for as long as the section crosses it -- which is the way
+    back to it.
 
     The library offers a legend of its own, and the reason gSurf leaves it off
     (`polygon_intersections_legend=False`) is what decides the shape of this
@@ -253,6 +330,19 @@ class SectionLegend(QtWidgets.QScrollArea):
     """
 
     SWATCH_PX = (20, 12)
+
+    # A unit's entry is a switch and a colour picker: the name takes it out of
+    # the section and puts it back, the swatch asks for another colour. Each
+    # carries what it names -- the layer's place in the overlay and the
+    # category -- and the window does the rest, because the state is the
+    # layer's and the map has to hear of it too.
+    toggled = QtCore.pyqtSignal(object)
+    recolour = QtCore.pyqtSignal(object)
+    restore = QtCore.pyqtSignal(object)
+
+    # The look of an entry switched off, which is the map legend's.
+    HIDDEN_ALPHA = 0.25
+    HIDDEN_TEXT = "#9a9a9a"
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -279,9 +369,16 @@ class SectionLegend(QtWidgets.QScrollArea):
         )
 
     def set_entries(self, entries):
-        """Rebuilds the column, unless this is what it is already showing."""
+        """
+        Rebuilds the column, unless this is what it is already showing.
 
-        entries = tuple(entries)
+        An entry is `(kind, label, color, switch, hidden, customised)`; the
+        last three may be left off, for the entries that switch nothing.
+        """
+
+        entries = tuple(
+            tuple(entry) + (None, False, False)[len(entry) - 3:] for entry in entries
+        )
 
         if entries == self._entries:
             return
@@ -302,14 +399,16 @@ class SectionLegend(QtWidgets.QScrollArea):
                 widget.setParent(None)
                 widget.deleteLater()
 
-        for kind, label, color in entries:
-            self._rows.addWidget(self._row(kind, label, color))
+        for kind, label, color, switch, hidden, customised in entries:
+            self._rows.addWidget(
+                self._row(kind, label, color, switch, hidden, customised)
+            )
 
         # Last, so a short legend sits at the top of the column rather than
         # spreading itself down the height of the window.
         self._rows.addStretch(1)
 
-    def _row(self, kind, label, color):
+    def _row(self, kind, label, color, switch=None, hidden=False, customised=False):
         if kind == "heading":
             heading = QtWidgets.QLabel(label)
 
@@ -330,17 +429,17 @@ class SectionLegend(QtWidgets.QScrollArea):
         # of its own -- a count, or a name in a group that shares one mark --
         # then lines up under the ones that have, indented by the space a
         # swatch would have taken.
-        swatch = QtWidgets.QLabel()
+        swatch = ClickableLabel()
         swatch.setFixedSize(*self.SWATCH_PX)
 
         if color is not None:
-            swatch.setPixmap(self._swatch(kind, color))
+            swatch.setPixmap(self._swatch(kind, color, faded=hidden))
 
         # Cut with an ellipsis rather than left to run off the edge of the
         # column, which is what a plain label does: `Membro di Ganca di Campo
         # Longo` clipped mid-word reads as the name of something else. The
         # whole of it is a hover away.
-        text = QtWidgets.QLabel()
+        text = ClickableLabel()
         text.setToolTip(label)
         text.setText(
             text.fontMetrics().elidedText(
@@ -348,10 +447,61 @@ class SectionLegend(QtWidgets.QScrollArea):
             )
         )
 
+        if switch is not None:
+            hand = QtCore.Qt.CursorShape.PointingHandCursor
+
+            text.setCursor(hand)
+            swatch.setCursor(hand)
+
+            state = "hidden from the section and the map" if hidden else "shown"
+            text.setToolTip(f"{label}\n{state} -- click to {'show' if hidden else 'hide'}")
+            swatch.setToolTip(f"{label}\nclick to change its colour")
+
+            text.clicked.connect(lambda switch=switch: self.toggled.emit(switch))
+            swatch.clicked.connect(lambda switch=switch: self.recolour.emit(switch))
+
+            # The rest on a right click, name or swatch: the way back to the
+            # colour the project or the wheel gave it, which only means
+            # something once one has been picked by hand.
+            for widget in (text, swatch):
+                widget.setContextMenuPolicy(
+                    QtCore.Qt.ContextMenuPolicy.CustomContextMenu
+                )
+                widget.customContextMenuRequested.connect(
+                    lambda point, widget=widget, switch=switch: self._menu(
+                        widget, point, switch, hidden, customised
+                    )
+                )
+
+            if customised:
+                swatch.setToolTip(
+                    f"{label}\nclick to change its colour, "
+                    "right-click to restore the original one"
+                )
+
+            if hidden:
+                text.setStyleSheet(f"color: {self.HIDDEN_TEXT};")
+
         line.addWidget(swatch)
         line.addWidget(text, stretch=1)
 
         return row
+
+    def _menu(self, widget, point, switch, hidden, customised):
+        menu = QtWidgets.QMenu(widget)
+
+        menu.addAction("Show" if hidden else "Hide").triggered.connect(
+            lambda: self.toggled.emit(switch)
+        )
+        menu.addAction("Change colour...").triggered.connect(
+            lambda: self.recolour.emit(switch)
+        )
+
+        restore = menu.addAction("Restore original colour")
+        restore.setEnabled(customised)
+        restore.triggered.connect(lambda: self.restore.emit(switch))
+
+        menu.exec(widget.mapToGlobal(point))
 
     def _room(self):
         """The width a label has, once the swatch and the margins are out."""
@@ -372,7 +522,7 @@ class SectionLegend(QtWidgets.QScrollArea):
             )
         )
 
-    def _swatch(self, kind, color):
+    def _swatch(self, kind, color, faded=False):
         """The mark the panel draws this with, at the size of a line of text."""
 
         from matplotlib.colors import to_rgba
@@ -388,6 +538,9 @@ class SectionLegend(QtWidgets.QScrollArea):
         # Alpha and all: an attitude tick is drawn at half opacity and a
         # swatch that showed it solid would be a swatch of another colour.
         shade = QtGui.QColor.fromRgbF(*to_rgba(color))
+
+        if faded:
+            shade.setAlphaF(shade.alphaF() * self.HIDDEN_ALPHA)
 
         if kind == "patch":
             painter.fillRect(0, 3, width, height - 6, shade)
@@ -1412,6 +1565,183 @@ class OddSpinBox(QtWidgets.QSpinBox):
         super().setValue(value + 1 if value % 2 == 0 else value)
 
 
+def exaggeration_box(value):
+    """The vertical exaggeration as a box: the section window has one, and so
+    has every profile exploded out of it."""
+
+    box = QtWidgets.QDoubleSpinBox()
+    box.setRange(*EXAGGERATION_RANGE)
+    box.setDecimals(1)
+    box.setSingleStep(0.5)
+    box.setPrefix("× ")
+    box.setValue(value)
+
+    # Typed numbers are taken when the typing ends and not per keystroke: a
+    # change of exaggeration rebuilds the panels, and "10" typed would be a
+    # section at 1 first.
+    box.setKeyboardTracking(False)
+
+    box.setToolTip(
+        "Vertical exaggeration: how many times taller than wide a metre of "
+        "the section is drawn. The panels are rebuilt at the new value."
+    )
+
+    return box
+
+
+def panel_height_px(width_px, s_span, z_span, exaggeration):
+    """
+    How tall a panel has to be for its box to fill the width it is given.
+
+    The box keeps the exaggeration as its aspect, so at a given width its
+    height is decided: the section's height over its length, times the
+    exaggeration, times the width. Asked for outright, it is the panels that
+    grow when the number goes up -- and the scroll area that deals with it --
+    rather than the boxes that shrink sideways into the middle of a panel of a
+    fixed height, which is what a 60 km section at five came out as: a strip
+    a third of the window wide.
+    """
+
+    if s_span <= 0.0:
+        return PANEL_MIN_PX
+
+    box = PANEL_BOX_WIDTH * width_px * exaggeration * z_span / s_span
+
+    # Room for the tick labels and the profile number, which sit inside the
+    # panel but outside the box.
+    return int(min(PANEL_MAX_PX, max(PANEL_FLOOR_PX, box + 24)))
+
+
+def show_unit_tip(text, widget):
+    """
+    The name of the body under the cursor, in a tooltip, or none.
+
+    A Qt tooltip and not an annotation on the figure: the panels are blitted,
+    and an artist that came and went with the cursor would have to be drawn
+    into every frame and kept out of every background. A tooltip is drawn by
+    Qt over the canvas and costs the figure nothing. Shown again only when
+    what it says changes, so it does not flicker as the hand moves along one
+    unit.
+    """
+
+    if not text:
+        hide_unit_tip()
+        return
+
+    if QtWidgets.QToolTip.isVisible() and QtWidgets.QToolTip.text() == text:
+        return
+
+    QtWidgets.QToolTip.showText(QtGui.QCursor.pos(), text, widget)
+
+
+def hide_unit_tip():
+    if QtWidgets.QToolTip.isVisible():
+        QtWidgets.QToolTip.hideText()
+
+
+class ExplodedProfile(QtWidgets.QWidget):
+    """
+    One profile of the bundle in a window of its own.
+
+    A bundle of nine on a 741-pixel screen gives each section a strip, and a
+    strip is where the stack is read rather than where a profile is: what a
+    contact does under the surface wants the whole height and a zoom. So a
+    profile can be taken out -- double-click its panel, or pick it from the
+    Explode button -- into a window with the matplotlib toolbar (zoom, pan,
+    save the figure) and an exaggeration of its own.
+
+    It is a snapshot. The section goes on being dragged in the window it came
+    from, and a window that followed would be the bundle again, one panel of
+    it at a time; held still, several can stay open side by side to be
+    compared, which is the other thing it is for. The title says which
+    profile it was and which way the bundle ran.
+
+    It closes for good, unlike the section and the traces: there is nothing
+    in it that was expensive, and nothing a menu would bring back.
+    """
+
+    def __init__(self, title, make_view, exaggeration, describe=None, parent=None):
+        super().__init__(parent)
+
+        # (axes, s, z) -> the body under the cursor, or None: the section
+        # window's lookup, bound to the one profile this window shows.
+        self.describe = describe
+
+        self.setWindowFlag(QtCore.Qt.WindowType.Window, True)
+        self.setAttribute(QtCore.Qt.WidgetAttribute.WA_DeleteOnClose, True)
+        self.setWindowTitle(title)
+
+        self.make_view = make_view
+        self.view = None
+        self.canvas = None
+        self.toolbar = None
+
+        self.exaggeration_box = exaggeration_box(exaggeration)
+        self.exaggeration_box.valueChanged.connect(self.show_at)
+
+        bar = QtWidgets.QHBoxLayout()
+        bar.setContentsMargins(6, 4, 6, 0)
+        bar.addWidget(QtWidgets.QLabel("vertical exaggeration"))
+        bar.addWidget(self.exaggeration_box)
+        bar.addStretch(1)
+
+        self.layout_ = QtWidgets.QVBoxLayout(self)
+        self.layout_.setContentsMargins(0, 0, 0, 0)
+        self.layout_.addLayout(bar)
+
+        self.show_at(exaggeration)
+
+        available = self.screen().availableGeometry()
+        self.resize(min(1100, available.width()), min(480, available.height()))
+
+    def show_at(self, exaggeration):
+        """The profile rebuilt at an exaggeration: the aspect is the panel's."""
+
+        import matplotlib.pyplot as plt
+
+        view = self.make_view(float(exaggeration))
+        canvas = FigureCanvasQTAgg(view.figure)
+        toolbar = NavigationToolbar2QT(canvas, self)
+
+        for old in (self.toolbar, self.canvas):
+            if old is not None:
+                self.layout_.removeWidget(old)
+                old.deleteLater()
+
+        if self.view is not None:
+            plt.close(self.view.figure)
+
+        self.view, self.canvas, self.toolbar = view, canvas, toolbar
+
+        canvas.mpl_connect("motion_notify_event", self._on_hover)
+        canvas.mpl_connect("figure_leave_event", lambda _event: hide_unit_tip())
+
+        self.layout_.addWidget(toolbar)
+        self.layout_.addWidget(canvas, stretch=1)
+
+    def restyle(self):
+        """Rebuilt in the palette as it now stands: a unit switched or recoloured."""
+
+        self.show_at(self.exaggeration_box.value())
+
+    def _on_hover(self, event):
+        if self.describe is None or event.inaxes is None:
+            hide_unit_tip()
+            return
+
+        show_unit_tip(
+            self.describe(event.inaxes, event.xdata, event.ydata), self.canvas
+        )
+
+    def closeEvent(self, event):
+        import matplotlib.pyplot as plt
+
+        if self.view is not None:
+            plt.close(self.view.figure)
+
+        super().closeEvent(event)
+
+
 class ProfilesWindow(QtWidgets.QMainWindow):
     """The map with a section trace on it; the section and the records beside it."""
 
@@ -1437,8 +1767,13 @@ class ProfilesWindow(QtWidgets.QMainWindow):
         self.window = None            # the DEM crop the sampling reads
         self.geoprofiles = None
         self.single = None
+        self._single_geoprofiles = None   # what the drag's panel last drew
         self.bundle = None
         self._bundle_reach = None
+        self._bundle_z = None         # the elevation window the bundle was built on
+
+        self.exaggeration = EXAGGERATION_DEFAULT
+        self.exploded = []            # the profiles taken out, while open
 
         # On, because a section whose colours are not explained anywhere is
         # what the legend was added for; off is for the run where the section
@@ -1480,7 +1815,7 @@ class ProfilesWindow(QtWidgets.QMainWindow):
         if "extent" in state:
             self.map_view.restore_framing(state["extent"])
 
-        self.update_bundle()
+        drawn = self.update_bundle()
 
         hint = "drag an end to move the section; the bundle follows on release"
 
@@ -1490,7 +1825,11 @@ class ProfilesWindow(QtWidgets.QMainWindow):
             )
             hint += f" (backdrop: {detail}, left out)"
 
-        self.statusBar().showMessage(hint)
+        # Not over a bundle that failed: the hint used to be written straight
+        # after it, and the one message saying why there was no section went
+        # with it before anybody could read it.
+        if drawn:
+            self.statusBar().showMessage(hint)
 
     # -- construction -----------------------------------------------------
 
@@ -1521,16 +1860,31 @@ class ProfilesWindow(QtWidgets.QMainWindow):
 
         self.section_legend = SectionLegend()
         self.section_legend.setVisible(self.legend_beside_section)
+        self.section_legend.toggled.connect(self._on_unit_toggled)
+        self.section_legend.recolour.connect(self._on_unit_recolour)
+        self.section_legend.restore.connect(self._on_unit_restore)
+
+        # Either legend may switch or recolour a unit; the map's says so with
+        # this, and the section's goes through the map to say it the same way.
+        self.map_view.categories_changed.connect(self._restyle_section)
 
         # Outside the scroll area, not in it: the panels scroll and the legend
         # is the same for all of them, being the bundle's and not one profile's.
         framed = QtWidgets.QWidget()
 
-        beside = QtWidgets.QHBoxLayout(framed)
+        beside = QtWidgets.QHBoxLayout()
         beside.setContentsMargins(0, 0, 0, 0)
         beside.setSpacing(0)
         beside.addWidget(scroll, stretch=1)
         beside.addWidget(self.section_legend)
+
+        self.section_scroll = scroll
+
+        stacked = QtWidgets.QVBoxLayout(framed)
+        stacked.setContentsMargins(0, 0, 0, 0)
+        stacked.setSpacing(0)
+        stacked.addWidget(self._build_section_bar())
+        stacked.addLayout(beside, stretch=1)
 
         self.section_window = SatelliteWindow(
             "gSurf - section", framed, SECTION_WINDOW_PX, parent=self
@@ -1563,6 +1917,53 @@ class ProfilesWindow(QtWidgets.QMainWindow):
 
         self._build_controls()
         self._build_menu()
+
+    def _build_section_bar(self):
+        """
+        What is about looking at the section, on the section's own window.
+
+        The count, the spacing and the reach are on the map's bar because they
+        change which ground is cut. The exaggeration changes nothing but the
+        picture, and it is set while looking at the picture -- which, the
+        windows being apart, is on another part of the screen from the map.
+        """
+
+        bar = QtWidgets.QWidget()
+
+        row = QtWidgets.QHBoxLayout(bar)
+        row.setContentsMargins(6, 3, 6, 3)
+
+        self.exaggeration_box = exaggeration_box(self.exaggeration)
+        self.exaggeration_box.valueChanged.connect(self._on_exaggeration_changed)
+
+        self.explode_button = QtWidgets.QToolButton()
+        self.explode_button.setText("Explode")
+        self.explode_button.setPopupMode(
+            QtWidgets.QToolButton.ToolButtonPopupMode.InstantPopup
+        )
+        self.explode_button.setToolTip(
+            "Open one profile of the bundle in a window of its own, with a zoom "
+            "and an exaggeration of its own. Double-clicking a panel does the same."
+        )
+
+        self.explode_menu = QtWidgets.QMenu(self.explode_button)
+        self.explode_menu.aboutToShow.connect(self._fill_explode_menu)
+        self.explode_button.setMenu(self.explode_menu)
+
+        # Why there is no bundle, when there is not: the status bar that says
+        # it is on the map's window, and it is this one that is being looked at.
+        self.section_note = QtWidgets.QLabel()
+        self.section_note.setStyleSheet("color: #b00020;")
+        self.section_note.setWordWrap(True)
+
+        row.addWidget(QtWidgets.QLabel("vertical exaggeration"))
+        row.addWidget(self.exaggeration_box)
+        row.addSpacing(12)
+        row.addWidget(self.explode_button)
+        row.addSpacing(12)
+        row.addWidget(self.section_note, stretch=1)
+
+        return bar
 
     def _build_controls(self):
         bar = self.addToolBar("section")
@@ -1846,6 +2247,14 @@ class ProfilesWindow(QtWidgets.QMainWindow):
             if self.panel is not None:
                 self.panel.refresh()
 
+        if "exaggeration" in state:
+            with _silent(self.exaggeration_box):
+                self.exaggeration_box.setValue(float(state["exaggeration"]))
+
+            if self.exaggeration_box.value() != self.exaggeration:
+                self.exaggeration = self.exaggeration_box.value()
+                self._drop_panels()
+
         # Through the action and not the attribute: the menu's tick is the
         # authority on whether the legend is up, and setting the flag behind it
         # would leave a box that disagrees with the window.
@@ -1910,6 +2319,9 @@ class ProfilesWindow(QtWidgets.QMainWindow):
         if "offset" in state:
             self.offset = float(state["offset"])
 
+        if "exaggeration" in state:
+            self.exaggeration = float(state["exaggeration"])
+
         if "trace" in state:
             self.trace = list(state["trace"])
 
@@ -1930,6 +2342,7 @@ class ProfilesWindow(QtWidgets.QMainWindow):
             "profiles": int(self.num_profiles),
             "offset": float(self.offset),
             "reach": self.traces.half_span if self.traces is not None else None,
+            "exaggeration": float(self.exaggeration),
             "legend": bool(self.legend_beside_section),
         }
 
@@ -2116,6 +2529,38 @@ class ProfilesWindow(QtWidgets.QMainWindow):
         self._bundle_reach = None       # the panel count changed: rebuild
         self.update_bundle()
 
+    def _on_exaggeration_changed(self, value):
+        self.exaggeration = float(value)
+        self._drop_panels()
+        self.update_bundle()
+
+    def _drop_panels(self):
+        """
+        Both canvases thrown away, to be built again on the next frame.
+
+        The exaggeration is the panels' aspect and the height they ask for,
+        both settled when a `ProfilesView` is built and left alone by every
+        `update` after it -- which is what keeps the blitting background good,
+        and why a new number is new panels rather than a redraw.
+        """
+
+        import matplotlib.pyplot as plt
+
+        for canvas in (self.single, self.bundle):
+            if canvas is None:
+                continue
+
+            self.stack.removeWidget(canvas)
+            canvas.deleteLater()
+
+            # `ProfilesView` makes its figure through pyplot, which holds on
+            # to every one of them until told otherwise.
+            plt.close(canvas.view.figure)
+
+        self.single = None
+        self.bundle = None
+        self._bundle_reach = None
+
     def _on_offset_changed(self, value):
         self.offset = float(value)
         self.update_bundle()
@@ -2132,19 +2577,19 @@ class ProfilesWindow(QtWidgets.QMainWindow):
 
     # -- the section ------------------------------------------------------
 
-    def _length(self):
-        (x0, y0), (x1, y1) = self.trace
+    def _length(self, trace=None):
+        (x0, y0), (x1, y1) = self.trace if trace is None else trace
 
         return float(np.hypot(x1 - x0, y1 - y0))
 
-    def _profilers(self, count):
+    def _profilers(self, count, trace=None):
         """The bundle, from the two ends and nothing between them."""
 
         from geogst.core.geology.profiles.profilers import Profilers
         from geogst.core.geometries.shapes.lines import Ln
 
         return Profilers.make_parallel_from_line(
-            src_trace=Ln(np.asarray(self.trace, dtype=float)),
+            src_trace=Ln(np.asarray(self.trace if trace is None else trace, dtype=float)),
             src_crs=self.session.crs.to_wkt(),
             num_profiles=count,
             offset=self.offset,
@@ -2274,15 +2719,21 @@ class ProfilesWindow(QtWidgets.QMainWindow):
 
         return dict(polygons), dict(lines), dict(dropped)
 
-    def _compute(self, count):
-        """A GeoProfiles with the topography and whatever was opened on it."""
+    def _compute(self, count, trace=None):
+        """
+        A GeoProfiles with the topography and whatever was opened on it.
+
+        Along the section's own trace, or along `trace` when one is given --
+        which is how a profile is exploded: the one line of the bundle, cut
+        again on its own.
+        """
 
         from geogst.core.geology.profiles.geoprofiles import GeoProfiles
 
-        if self._length() < 1.0:
+        if self._length(trace) < 1.0:
             return None, "the section has no length yet"
 
-        profilers = self._profilers(count)
+        profilers = self._profilers(count, trace)
         grid = self._grid(profilers)
 
         if grid is None:
@@ -2319,28 +2770,67 @@ class ProfilesWindow(QtWidgets.QMainWindow):
 
         return float(np.hypot(right - left, top - bottom))
 
-    def _axis_params(self, s_max):
+    def _dem_z_window(self):
+        """Everything the DEM holds, with room above and below."""
+
+        low, high = self.session.dem.z_range
+
+        return float(low) - Z_MARGIN, float(high) + Z_MARGIN
+
+    @staticmethod
+    def section_z_window(geoprofiles):
+        """
+        The elevation window a drawn section is fitted to, or None.
+
+        Over every profile of the bundle at once, so that the panels share one
+        window and a unit that sits higher in one profile than the next reads
+        as higher. None when there is no elevation at all to fit -- a section
+        entirely over the DEM's nodata -- and the DEM's window is used instead.
+        """
+
+        try:
+            low, high = float(geoprofiles.z_min()), float(geoprofiles.z_max())
+        except (TypeError, ValueError):
+            return None
+
+        if not (np.isfinite(low) and np.isfinite(high)):
+            return None
+
+        pad = max(SECTION_Z_PAD, 0.1 * (high - low))
+
+        low = np.floor((low - pad) / SECTION_Z_PAD) * SECTION_Z_PAD
+        high = np.ceil((high + pad) / SECTION_Z_PAD) * SECTION_Z_PAD
+
+        return float(low), float(high)
+
+    def _axis_params(self, s_max, exaggeration=None, z_window=None):
         """
         The window the panels keep, said outright rather than autoscaled.
 
         Both axes, because the first section drawn is rarely the longest and
-        `ProfilesView` settles its window on the first frame: elevation from
-        the DEM's own range, distance from whatever the caller can promise.
+        `ProfilesView` settles its window on the first frame. Elevation is the
+        DEM's whole range unless a window is given: that is what the panel a
+        drag draws in needs, since the hand may take the line anywhere on the
+        map, while the bundle and an exploded profile -- drawn once the hand
+        has stopped -- are given their own relief. Distance is whatever the
+        caller can promise.
         """
 
         from geogst.plots.parameters import AxisPlotParams
 
-        low, high = self.session.dem.z_range
+        low, high = self._dem_z_window() if z_window is None else z_window
 
         return AxisPlotParams(
-            z_min=float(low) - Z_MARGIN,
-            z_max=float(high) + Z_MARGIN,
+            z_min=low,
+            z_max=high,
             s_min=0.0,
             s_max=s_max,
-            vertical_exaggeration=1.0,
+            vertical_exaggeration=(
+                self.exaggeration if exaggeration is None else exaggeration
+            ),
         )
 
-    def _polygon_colors(self):
+    def _polygon_colors(self, with_hidden=False):
         """
         The colour of each unit, so that the section is drawn in the map's.
 
@@ -2361,8 +2851,14 @@ class ProfilesWindow(QtWidgets.QMainWindow):
         wide as a legend that wide, and settles it at build: the section panel
         would carry the names of units the trace has since been dragged away
         from. The map above is doing the dragging and has the same colours in
-        its own legend, cut and switchable, so the section says the colours and
-        the map says what they mean.
+        its own legend, cut and switchable; the one beside the section is
+        built per frame from what is crossed (see `SectionLegend`).
+
+        A category switched off -- in this legend or the map's, the state being
+        the layer's -- is handed over as `"none"`, which draws it in no colour
+        at all and leaves the topography under it to be read. Asked for
+        `with_hidden`, it is the colour the unit would have, which is what its
+        entry in the legend shows, greyed.
         """
 
         colors = {}
@@ -2372,22 +2868,328 @@ class ProfilesWindow(QtWidgets.QMainWindow):
                 continue
 
             for value, colour in source.colors.items():
+                if not with_hidden and value in source.hidden:
+                    colour = "none"
+
                 colors[str(value)] = colour
 
         return colors
 
-    def _view_for(self, geoprofiles, s_max):
+    def _view_for(
+        self, geoprofiles, s_max, exaggeration=None, first_profile_ndx=0, z_window=None
+    ):
         from geogst.plots.profiles import ProfilesView
 
         return ProfilesView(
             geoprofiles,
-            axis_params=self._axis_params(s_max),
+            axis_params=self._axis_params(s_max, exaggeration, z_window),
+            first_profile_ndx=first_profile_ndx,
             height=1.6,
             line_attitudes_intersections=_dock_style(),
             line_intersections=_crossing_style(),
             polygon_intersections=self._polygon_colors(),
             polygon_intersections_legend=False,
         )
+
+    def _canvas_for(self, geoprofiles, s_max, z_window=None):
+        """A section canvas, its panels as tall as the exaggeration asks."""
+
+        low, high = self._dem_z_window() if z_window is None else z_window
+
+        # The viewport and not the window: what the panels get is what is left
+        # once the legend and the scroll bar have taken theirs. Before the
+        # window is up it is a hundred pixels of nothing, and the width it
+        # will come up at is the better guess.
+        width = self.section_scroll.viewport().width()
+
+        if not self.section_window.isVisible() or width < 200:
+            width = SECTION_WINDOW_PX[0] - SECTION_LEGEND_PX
+
+        panel_px = panel_height_px(
+            width,
+            s_max,
+            high - low,
+            self.exaggeration,
+        )
+
+        canvas = SectionCanvas(
+            self._view_for(geoprofiles, s_max, z_window=z_window), panel_px=panel_px
+        )
+        canvas.canvas.mpl_connect("button_press_event", self._on_section_pressed)
+        canvas.canvas.mpl_connect(
+            "motion_notify_event", lambda event, c=canvas: self._on_section_hover(event, c)
+        )
+        canvas.canvas.mpl_connect("figure_leave_event", lambda _event: hide_unit_tip())
+
+        return canvas
+
+    # -- the units: switched, recoloured, named under the cursor ------------
+
+    def _on_unit_toggled(self, switch):
+        source_ndx, value = switch
+        self.session.overlay.sources[source_ndx].toggle((value,))
+        self.map_view.categories_edited()
+
+    def _on_unit_recolour(self, switch):
+        """Another colour for a unit, the way the map's legend gives one."""
+
+        source_ndx, value = switch
+        source = self.session.overlay.sources[source_ndx]
+
+        self.map_view.recolour_category(source, value, parent=self.section_window)
+
+    def _on_unit_restore(self, switch):
+        source_ndx, value = switch
+        self.map_view.restore_category(self.session.overlay.sources[source_ndx], value)
+
+    def _restyle_section(self, *_):
+        """
+        The panels redrawn in the palette as it now stands.
+
+        Redrawn, not rebuilt: the palette is drawn with the data, so the
+        panels, their background and their size all stay, and a unit switched
+        off costs what a frame of a drag costs. The panel not on show takes
+        the palette too and draws in it next time it is used; the exploded
+        profiles are rebuilt, there being one panel in each.
+        """
+
+        palette = self._polygon_colors()
+
+        for canvas in (self.single, self.bundle):
+            if canvas is not None:
+                canvas.view.restyle_polygons(palette)
+
+        current = self.stack.currentWidget()
+        shown = None
+
+        if current is self.bundle and self.geoprofiles is not None:
+            shown = self.geoprofiles
+        elif current is self.single and self._single_geoprofiles is not None:
+            shown = self._single_geoprofiles
+
+        if shown is not None:
+            current.redraw(shown)
+            self._refresh_section_legend(shown)
+
+        for window in list(self.exploded):
+            window.restyle()
+
+    def _unit_names(self):
+        """Each unit's name as the legends spell it, and its layer's."""
+
+        names = {}
+
+        for source in self.session.overlay.sources:
+            if source.role != "polygons":
+                continue
+
+            heading = source.layer or source.path.stem
+
+            for value in source.category_order or [heading]:
+                names[str(value)] = (source._legend_label(value, width=60), heading)
+
+        return names
+
+    def describe_unit(self, geoprofile, s, z, ax, which):
+        """
+        The body the section is drawn in at `s`, if the cursor is on it.
+
+        Looked up in the intersections and not asked of the artists. A sheet
+        crossed by a bundle is a few thousand coloured stretches, each its own
+        Line2D, and asking each whether it contains the cursor on every move
+        of the mouse is the slow way to an answer the numbers already hold: a
+        unit is a run of distances along the profile, and the cursor is one
+        distance. A switched-off unit is not answered for -- it is not drawn.
+        """
+
+        topography = geoprofile.topo_profile
+
+        if topography is None or s is None or z is None:
+            return None
+
+        along, heights = topography.s_arr(), topography.z_arr()
+
+        if not len(along) or not along[0] <= s <= along[-1]:
+            return None
+
+        ground = float(np.interp(s, along, heights))
+
+        if not np.isfinite(ground):
+            return None
+
+        _, cursor_px = ax.transData.transform((s, z))
+        _, ground_px = ax.transData.transform((s, ground))
+
+        if abs(cursor_px - ground_px) > HOVER_PX:
+            return None
+
+        palette = self._polygon_colors()
+
+        for part in geoprofile.polygons_intersections or ():
+            for element in part:
+                if palette.get(str(element.id)) == "none":
+                    continue
+
+                for stretch in element.arrays:
+                    if len(stretch) < 2:
+                        continue
+
+                    start, end = min(stretch[0], stretch[1]), max(stretch[0], stretch[1])
+
+                    if start <= s <= end:
+                        name, layer = self._unit_names().get(
+                            str(element.id), (str(element.id), "")
+                        )
+
+                        return (
+                            f"{name}\n{layer}\n"
+                            f"{start / 1000.0:.2f} - {end / 1000.0:.2f} km along "
+                            f"{which}, ground at {ground:.0f} m"
+                        )
+
+        return None
+
+    def _on_section_hover(self, event, canvas):
+        if event.inaxes is None or canvas is not self.stack.currentWidget():
+            hide_unit_tip()
+            return
+
+        axes = canvas.view.axes
+
+        if event.inaxes not in axes:
+            hide_unit_tip()
+            return
+
+        ndx = axes.index(event.inaxes)
+
+        if canvas is self.bundle:
+            geoprofiles = self.geoprofiles
+            count = len(axes)
+            if count == 1:
+                which = "the trace"
+            else:
+                which = f"profile {ndx + 1} of {count}" + (
+                    " (the trace)" if ndx == count // 2 else ""
+                )
+        else:
+            geoprofiles = self._single_geoprofiles
+            which = "the trace"
+
+        if geoprofiles is None or ndx >= geoprofiles.num_profiles():
+            hide_unit_tip()
+            return
+
+        text = self.describe_unit(
+            geoprofiles[ndx], event.xdata, event.ydata, event.inaxes, which
+        )
+        show_unit_tip(text, canvas.canvas)
+
+    # -- one profile on its own --------------------------------------------
+
+    def _on_section_pressed(self, event):
+        """A double-click on a panel of the bundle explodes that profile."""
+
+        if not event.dblclick or self.bundle is None:
+            return
+
+        if self.stack.currentWidget() is not self.bundle:
+            return
+
+        axes = self.bundle.view.axes
+
+        if event.inaxes in axes:
+            self.explode(axes.index(event.inaxes))
+
+    def _fill_explode_menu(self):
+        self.explode_menu.clear()
+
+        count = 0 if self.geoprofiles is None else self.geoprofiles.num_profiles()
+
+        if count == 0:
+            action = self.explode_menu.addAction("no bundle drawn")
+            action.setEnabled(False)
+            return
+
+        for ndx in range(count):
+            text = f"Profile {ndx + 1}"
+
+            if count > 1 and ndx == count // 2:
+                text += "  (the trace)"
+
+            action = self.explode_menu.addAction(text)
+            action.triggered.connect(lambda _=False, ndx=ndx: self.explode(ndx))
+
+    def explode(self, ndx):
+        """
+        Profile `ndx` of the bundle as it stands, in a window of its own.
+
+        Cut again along its own line rather than lifted out of the bundle:
+        a `ProfilesView` draws a GeoProfiles, the bundle's is nine profiles,
+        and the one line costs a twentieth of a second to sample anew.
+
+        A Qt slot, so nothing may leave it as an exception -- under PyQt6
+        that is an abort and not a message. What goes wrong is said instead.
+        """
+
+        if self.geoprofiles is None:
+            return
+
+        lines = self.geoprofiles.profilers.lines
+
+        if not 0 <= ndx < len(lines):
+            return
+
+        coords = lines[ndx].coords
+        trace = [tuple(coords[0, :2]), tuple(coords[-1, :2])]
+
+        try:
+            geoprofiles, problem = self._compute(1, trace)
+        except Exception as error:      # noqa: BLE001 -- a slot; see above
+            geoprofiles, problem = None, str(error)
+
+        if geoprofiles is None:
+            QtWidgets.QMessageBox.warning(
+                self.section_window, "Profile not exploded", problem
+            )
+            return
+
+        s_max = self._length(trace) * 1.02
+        z_window = self.section_z_window(geoprofiles)
+
+        def make_view(exaggeration):
+            return self._view_for(
+                geoprofiles,
+                s_max,
+                exaggeration=exaggeration,
+                first_profile_ndx=ndx,
+                z_window=z_window,
+            )
+
+        count = len(lines)
+        (x0, y0), (x1, y1) = trace
+
+        title = (
+            f"gSurf - profile {ndx + 1} of {count} - "
+            f"{self._length(trace) / 1000.0:.2f} km from "
+            f"{x0:.0f}, {y0:.0f} to {x1:.0f}, {y1:.0f}"
+        )
+
+        def describe(ax, s, z):
+            return self.describe_unit(
+                geoprofiles[0], s, z, ax, f"profile {ndx + 1} of {count}"
+            )
+
+        window = ExplodedProfile(
+            title, make_view, self.exaggeration, describe=describe, parent=self
+        )
+
+        self.exploded.append(window)
+        window.destroyed.connect(
+            lambda _=None, window=window: self.exploded.remove(window)
+            if window in self.exploded else None
+        )
+
+        window.show()
 
     # -- what the panels are showing, said beside them --------------------
 
@@ -2437,10 +3239,10 @@ class ProfilesWindow(QtWidgets.QMainWindow):
         from matplotlib.colors import to_rgba
 
         entries = []
-        palette = self._polygon_colors()
+        palette = self._polygon_colors(with_hidden=True)
         crossed = _crossings(geoprofiles.polygons_intersections)
 
-        for source in self.session.overlay.sources:
+        for source_ndx, source in enumerate(self.session.overlay.sources):
             if source.role != "polygons":
                 continue
 
@@ -2457,21 +3259,29 @@ class ProfilesWindow(QtWidgets.QMainWindow):
 
             entries.append(("heading", heading, None))
 
-            shown = listed[: VectorSource.MAX_LEGEND_ENTRIES]
-            rest = listed[VectorSource.MAX_LEGEND_ENTRIES :]
-
-            for value in shown:
+            # Every unit crossed, and not the map's first dozen: this column
+            # scrolls, and a unit cut off here would be the one unit in the
+            # section with no name and no switch.
+            for value in listed:
                 colour = palette.get(str(value), "red")
 
                 # `_legend_label` on purpose, private as it is: a unit spelled
                 # one way beside the map and another beside the section would
                 # read as two units.
-                entries.append(
-                    ("patch", source._legend_label(value), _as_color(colour))
-                )
+                # A layer categorised by nothing has no category to switch
+                # or recolour: its one colour is the flat style's.
+                switch = (source_ndx, value) if value in source.colors else None
 
-            if rest:
-                entries.append(("note", f"+{len(rest)} more", None))
+                entries.append(
+                    (
+                        "patch",
+                        source._legend_label(value),
+                        _as_color(colour),
+                        switch,
+                        value in source.hidden,
+                        source.is_customised(value),
+                    )
+                )
 
         met = sorted(
             ((name, count) for name, count in
@@ -2554,11 +3364,12 @@ class ProfilesWindow(QtWidgets.QMainWindow):
             # The whole diagonal, once: while the hand is moving, a panel that
             # rescaled under the line would make every frame a different
             # picture and throw away the blitting background with it.
-            self.single = SectionCanvas(self._view_for(geoprofiles, self._reach()))
+            self.single = self._canvas_for(geoprofiles, self._reach())
             self.stack.addWidget(self.single)
 
         self.stack.setCurrentWidget(self.single)
         self.single.redraw(geoprofiles)
+        self._single_geoprofiles = geoprofiles
         self.map_view.blit()
 
         # Of the one profile on screen, not of the bundle it will become: the
@@ -2568,15 +3379,34 @@ class ProfilesWindow(QtWidgets.QMainWindow):
         self._report(geoprofiles, 1, computed - start, perf_counter() - computed)
 
     def update_bundle(self):
-        """The parallel bundle, once the hand has stopped."""
+        """
+        The parallel bundle, once the hand has stopped. False if it failed.
+
+        Failing, it used to leave the one profile of the drag on screen and say
+        why in a status bar the next message overwrote -- which read as a
+        bundle of three that drew one, now and then and for no reason. It
+        says so now, on the section's own window, and what is on screen is
+        called what it is.
+        """
 
         start = perf_counter()
 
         geoprofiles, problem = self._compute(self.num_profiles)
 
         if geoprofiles is None:
+            if self.single is not None and self.stack.currentWidget() is self.single:
+                problem = (
+                    f"bundle of {self.num_profiles} not drawn, only the trace's "
+                    f"own profile is shown: {problem}"
+                )
+            else:
+                problem = f"section not drawn: {problem}"
+
+            self.section_note.setText(problem)
             self.statusBar().showMessage(problem)
-            return
+            return False
+
+        self.section_note.clear()
 
         computed = perf_counter()
 
@@ -2588,18 +3418,37 @@ class ProfilesWindow(QtWidgets.QMainWindow):
         # seven-kilometre section on a seventeen-kilometre axis is readable but
         # it is not the figure anybody wants to keep. Rebuilt only when the
         # length has moved enough to matter, since a rebuild is the panels.
+        # The elevation the same way: rebuilt when the relief has left the
+        # window, or shrunk to a small part of it.
         length = self._length()
         fitted = self.bundle is not None and self._bundle_reach is not None and (
             0.55 * self._bundle_reach <= length <= self._bundle_reach
         )
 
+        z_needed = self.section_z_window(geoprofiles)
+
+        if fitted and self._bundle_z != z_needed:
+            if self._bundle_z is None or z_needed is None:
+                fitted = False
+            else:
+                low, high = self._bundle_z
+                fitted = (
+                    low <= z_needed[0]
+                    and z_needed[1] <= high
+                    and z_needed[1] - z_needed[0] >= SECTION_Z_FILL * (high - low)
+                )
+
         if not fitted:
             if self.bundle is not None:
+                import matplotlib.pyplot as plt
+
                 self.stack.removeWidget(self.bundle)
                 self.bundle.deleteLater()
+                plt.close(self.bundle.view.figure)
 
             self._bundle_reach = length * 1.02
-            self.bundle = SectionCanvas(self._view_for(geoprofiles, self._bundle_reach))
+            self._bundle_z = z_needed
+            self.bundle = self._canvas_for(geoprofiles, self._bundle_reach, z_needed)
             self.stack.addWidget(self.bundle)
 
         self.stack.setCurrentWidget(self.bundle)
@@ -2614,6 +3463,8 @@ class ProfilesWindow(QtWidgets.QMainWindow):
             self.panel.show_crossings(geoprofiles)
 
         self._report(geoprofiles, self.num_profiles, computed - start, perf_counter() - computed)
+
+        return True
 
     def _draw_reach(self):
         """

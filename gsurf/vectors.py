@@ -49,6 +49,28 @@ def single_parts(geometry, wanted):
     return kept, skipped
 
 
+class LegendExpander:
+    """
+    What the '+N more' entry switches: not categories, but how many are listed.
+
+    It answers the two calls a legend switch is asked -- `toggle` and
+    `is_hidden` -- so the map legend wires it like any other entry, and a click
+    on it lists the whole layer or folds it back to the first dozen. Never
+    "hidden": an entry that reads as a way to more names must not be greyed.
+    """
+
+    def __init__(self, source):
+        self.source = source
+
+    def is_hidden(self, values):
+        return False
+
+    def toggle(self, values):
+        self.source.legend_expanded = not self.source.legend_expanded
+
+        return self.source.legend_expanded
+
+
 class VectorSource:
     """
     One backdrop vector layer, in the role it was given.
@@ -136,6 +158,7 @@ class VectorSource:
         colors=None,
         labels=None,
         hidden=(),
+        custom_colors=None,
     ):
         import geopandas as gpd  # heavy to import: only when actually needed
         from shapely.geometry import box
@@ -145,6 +168,7 @@ class VectorSource:
         self.layer = layer
         self.category_field = category_field
         self.colors = {}
+        self.default_colors = {}
         self.labels = dict(labels or {})
         self.frame = None
         self.problem = None
@@ -155,6 +179,12 @@ class VectorSource:
         # categories the project had and not the ones this file turns out to
         # hold, and the two differ whenever the project is older than the data.
         self.given_colors = {value: tuple(colour) for value, colour in (colors or {}).items()}
+
+        # And what was picked by hand in gSurf, in an earlier run or this one,
+        # which goes over both the project and the wheel: see `palettes`.
+        self.custom_colors = {
+            str(value): tuple(colour) for value, colour in (custom_colors or {}).items()
+        }
 
         # One artist per category, and which of them are currently off the map.
         # A layer with no categories has a single artist under the key None, and
@@ -167,6 +197,11 @@ class VectorSource:
         self.artists = {}
         self.hidden = set(hidden)
         self.category_order = []
+
+        # Whether the legend lists every category or stops at the first dozen.
+        # Folded to start with, for the reason MAX_LEGEND_ENTRIES gives; opened
+        # from the legend itself, by its '+N more' entry.
+        self.legend_expanded = False
 
         try:
             complete = gpd.read_file(path, layer=layer) if layer else gpd.read_file(path)
@@ -390,9 +425,16 @@ class VectorSource:
         wheel = list(colormaps["tab20"].colors) + list(colormaps["tab20b"].colors)
         order = sorted(values.unique())
 
-        self.colors = {
+        # What each category would be with nothing picked by hand, kept for the
+        # way back to it: see `reset_color`.
+        self.default_colors = {
             value: self.given_colors.get(value) or wheel[i % len(wheel)]
             for i, value in enumerate(order)
+        }
+
+        self.colors = {
+            value: self.custom_colors.get(value) or self.default_colors[value]
+            for value in order
         }
 
         if self.CATEGORY_FALLBACK in complete.columns and self.category_field != self.CATEGORY_FALLBACK:
@@ -508,7 +550,7 @@ class VectorSource:
         which way it went.
 
         A block wholly off comes back on; a block even partly on goes off.
-        Anything subtler would leave the '+N more' entry unreadable: clicking it
+        Anything subtler would leave a block switch unreadable: clicking it
         twice has to be the same as not clicking it.
         """
 
@@ -528,6 +570,54 @@ class VectorSource:
     def show_all(self):
         self.hidden.clear()
         self._apply_visibility()
+
+    def set_color(self, value, colour):
+        """
+        Gives a category another colour, on the map and wherever it is read.
+
+        Recorded as picked by hand as well, which is what `palettes` keeps.
+
+        `colors` is the palette the section reads too, so a unit recoloured
+        here is recoloured there by the same assignment: one palette, not two
+        kept in step. The map's own artist is touched up in place -- its alpha
+        is the layer's and stays -- and the legend is the caller's to rebuild,
+        as it is after a toggle.
+        """
+
+        if value not in self.colors:
+            return
+
+        self.colors[value] = tuple(float(c) for c in colour[:3])
+        self.custom_colors[value] = self.colors[value]
+
+        artist = self.artists.get(value)
+
+        if artist is None:
+            return
+
+        if self.role == "lines":
+            artist.set_color(self.colors[value])
+        else:
+            artist.set_facecolor(self.colors[value])
+
+    def reset_color(self, value):
+        """
+        Takes a category back to the colour it had before it was picked by hand.
+
+        Which is the project's where the project names it, and the wheel's
+        otherwise: the same colour the layer would open in if nobody had ever
+        touched it.
+        """
+
+        if value not in self.default_colors:
+            return
+
+        self.custom_colors.pop(value, None)
+        self.set_color(value, self.default_colors[value])
+        self.custom_colors.pop(value, None)
+
+    def is_customised(self, value):
+        return value in self.custom_colors
 
     def _legend_label(self, value, width=28):
         name = self.labels.get(value, "")
@@ -616,9 +706,11 @@ class VectorSource:
             return [handle]
 
         # Only the categories actually on show, heaviest first: see
-        # _order_by_weight for why that order and not the alphabet.
-        listed = self.category_order[: self.MAX_LEGEND_ENTRIES]
-        rest = self.category_order[self.MAX_LEGEND_ENTRIES :]
+        # _order_by_weight for why that order and not the alphabet. Past the
+        # cut they are folded under one entry, which is what opens them.
+        cut = len(self.category_order) if self.legend_expanded else self.MAX_LEGEND_ENTRIES
+        listed = self.category_order[:cut]
+        rest = self.category_order[cut:]
 
         handles = [self._layer_handle()]
         handles += [
@@ -626,18 +718,19 @@ class VectorSource:
             for value in listed
         ]
 
-        if rest:
+        if len(self.category_order) > self.MAX_LEGEND_ENTRIES:
             from matplotlib.patches import Patch
 
-            # The categories past the cut stay coloured on the map, and this
-            # entry is what they are switched by: without it they would be the
-            # only ones that cannot be taken off it.
-            handle = Patch(
-                facecolor="none",
-                edgecolor="none",
-                label=f"+{len(rest)} more in {self.role}",
+            # Said as a thing to click, because nothing else on a legend looks
+            # like one: without the words it read as a count and nothing more.
+            label = (
+                f"+{len(rest)} more in {self.role} (click to list)"
+                if rest
+                else f"fewer in {self.role} (click to fold)"
             )
-            handle._gsurf_switch = (self, tuple(rest))
+
+            handle = Patch(facecolor="none", edgecolor="none", label=label)
+            handle._gsurf_switch = (LegendExpander(self), ())
             handles.append(handle)
 
         return handles

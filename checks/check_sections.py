@@ -67,6 +67,7 @@ def main():
     from checks.synthetic import synthetic_dem
     from gsurf.session import Session
     from gsurf.tools import profiles as tool
+    from gsurf.sections import applicable as sections_applicable
 
     app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
 
@@ -861,8 +862,8 @@ def main():
         shown.update_bundle()
 
         entries = shown._section_legend_entries(shown.geoprofiles)
-        patches = {label for kind, label, _ in entries if kind == "patch"}
-        notes = [label for kind, label, _ in entries if kind == "note"]
+        patches = {label for kind, label, *_ in entries if kind == "patch"}
+        notes = [label for kind, label, *_ in entries if kind == "note"]
         palette = shown._polygon_colors()
 
         check("the legend names the units this section crosses",
@@ -881,9 +882,9 @@ def main():
 
         check("each swatch is the colour the panel drew that unit in",
               all(color == tool._as_color(palette[label])
-                  for kind, label, color in entries if kind == "patch"))
+                  for kind, label, color, *_ in entries if kind == "patch"))
 
-        dots = [(label, color) for kind, label, color in entries if kind == "dot"]
+        dots = [(label, color) for kind, label, color, *_ in entries if kind == "dot"]
 
         check("the line crossings claim one colour between them",
               len(dots) == 1 and dots[0][0].startswith("crossings ("),
@@ -895,7 +896,7 @@ def main():
               ", ".join(notes))
 
         check("with no traces loaded there is nothing to say about attitudes",
-              not any(kind == "tick" for kind, _, _ in entries))
+              not any(kind == "tick" for kind, *_ in entries))
 
         # -- the column itself
 
@@ -939,11 +940,127 @@ def main():
               "the walk is cheap but it is per frame")
 
         shown.legend_action.setChecked(True)
-        moved = {label for kind, label, _ in legend._entries if kind == "patch"}
+        moved = {label for kind, label, *_ in legend._entries if kind == "patch"}
 
         check("and it catches up on the section it comes back to",
               not legend.isHidden() and moved == {"elsewhere"},
               ", ".join(sorted(moved)) or "nothing")
+
+        # -- the units as switches, shared with the map ---------------------
+
+        print("\n-- the section's legend as switches, and the unit under the cursor --")
+
+        from PyQt6 import QtGui
+        from PyQt6.QtTest import QTest
+
+        shown.trace = [(cx - 3500.0, cy), (cx + 2500.0, cy)]
+        shown._redraw_trace()
+        shown.update_bundle()
+        app.processEvents()
+
+        units = next(src for src in backdrop.overlay.sources if src.role == "polygons")
+
+        def unit_row(value):
+            """The name label and the swatch of a unit's row in the column."""
+
+            for row in legend.widget().findChildren(QtWidgets.QWidget):
+                labels = row.findChildren(tool.ClickableLabel)
+
+                if len(labels) == 2 and labels[1].toolTip().startswith(value):
+                    return labels[1], labels[0]
+
+            return None, None
+
+        name, swatch = unit_row("crossed one")
+
+        check("a unit's row has a name and a swatch to click", name is not None)
+
+        if name is not None:
+            QTest.mouseClick(name, QtCore.Qt.MouseButton.LeftButton)
+            app.processEvents()
+
+        palette = shown.bundle.view._style["polygon_intersections"]
+
+        check("its name clicked takes it out of the section",
+              palette.get("crossed one") == "none"
+              and palette.get("crossed two") not in (None, "none"))
+
+        check("and off the map, the state being the layer's",
+              "crossed one" in units.hidden
+              and not units.artists["crossed one"].get_visible())
+
+        check("while it stays in the legend, greyed, as the way back",
+              any(e[3] and e[3][1] == "crossed one" and e[4]
+                  for e in legend._entries))
+
+        name, swatch = unit_row("crossed one")
+        QTest.mouseClick(name, QtCore.Qt.MouseButton.LeftButton)
+        app.processEvents()
+
+        check("clicked again it is back",
+              "crossed one" not in units.hidden
+              and shown.bundle.view._style["polygon_intersections"]["crossed one"] != "none")
+
+        # The map's legend switching the same unit: the section follows.
+        units.toggle(("crossed two",))
+        shown.map_view.categories_edited()
+        app.processEvents()
+
+        check("switched from the map's legend, the section follows",
+              shown.bundle.view._style["polygon_intersections"]["crossed two"] == "none")
+
+        units.toggle(("crossed two",))
+        shown.map_view.categories_edited()
+
+        # The swatch: the dialog answered without a hand, the rest for real.
+        picked = QtGui.QColor(10, 200, 30)
+        asked = QtWidgets.QColorDialog.getColor
+        QtWidgets.QColorDialog.getColor = staticmethod(lambda *a, **k: picked)
+
+        try:
+            name, swatch = unit_row("crossed one")
+            QTest.mouseClick(swatch, QtCore.Qt.MouseButton.LeftButton)
+            app.processEvents()
+        finally:
+            QtWidgets.QColorDialog.getColor = asked
+
+        wanted = tuple(picked.getRgbF()[:3])
+        drawn = shown.bundle.view._style["polygon_intersections"]["crossed one"]
+
+        check("the swatch clicked recolours the unit in the section",
+              np.allclose(drawn, wanted), f"{drawn}")
+
+        check("and on the map, from the same palette",
+              np.allclose(units.artists["crossed one"].get_facecolor()[0][:3], wanted))
+
+        # The unit under the cursor, read off the intersections.
+        profile = shown.geoprofiles[0]
+        ax = shown.bundle.view.axes[0]
+        along = profile.topo_profile.s_arr()
+        heights = profile.topo_profile.z_arr()
+
+        # "crossed one" runs from 500 to 2500 m along this trace.
+        s = 1500.0
+        ground = float(np.interp(s, along, heights))
+        said = shown.describe_unit(profile, s, ground, ax, "the trace") or ""
+
+        check("on the ground over a unit, the section names it",
+              said.startswith("crossed one") and "unita" in said, said.replace("\n", " | "))
+
+        check("in the air over it, it does not",
+              shown.describe_unit(profile, s, ground + 5000.0, ax, "the trace") is None)
+
+        check("nor where no unit was crossed",
+              shown.describe_unit(profile, 2750.0,
+                                  float(np.interp(2750.0, along, heights)),
+                                  ax, "the trace") is None)
+
+        units.toggle(("crossed one",))
+
+        check("nor over a unit switched off, which is not drawn",
+              shown.describe_unit(profile, s, ground, ax, "the trace") is None)
+
+        units.toggle(("crossed one",))
 
         shown.close()
         backdrop.close()
@@ -970,7 +1087,7 @@ def main():
         window.update_bundle()
 
         crossings = tool._attitude_crossings(window.geoprofiles)
-        ticks = [label for kind, label, _ in
+        ticks = [label for kind, label, *_ in
                  window._section_legend_entries(window.geoprofiles) if kind == "tick"]
 
         check("the attitudes are named where the section meets any",
@@ -1022,6 +1139,118 @@ def main():
             second.close()
 
         bare.close()
+
+    # -- the exaggeration, and a profile taken out ---------------------------
+
+    print("\n-- the vertical exaggeration, and a profile exploded --")
+
+    window.section_window.show()
+    app.processEvents()
+
+    flat = window.bundle.canvas.minimumHeight()
+    window.exaggeration_box.setValue(4.0)
+    app.processEvents()
+
+    check("the exaggeration is the panels' aspect",
+          all(ax.get_aspect() == 4.0 for ax in window.bundle.view.axes),
+          str(window.bundle.view.axes[0].get_aspect()))
+
+    check("and the panels grow taller for it, rather than narrower",
+          window.bundle.canvas.minimumHeight() >= flat,
+          f"{flat} px -> {window.bundle.canvas.minimumHeight()} px")
+
+    check("it is kept with the section",
+          window.current_state().get("exaggeration") == 4.0)
+
+    check("and a remembered one comes back as a habit, anywhere",
+          sections_applicable(session, {"exaggeration": 7.5}).get("exaggeration") == 7.5)
+
+    check("one no box would hold does not",
+          "exaggeration" not in sections_applicable(session, {"exaggeration": 500.0}))
+
+    window.update_bundle()
+    fitted_z = tool.ProfilesWindow.section_z_window(window.geoprofiles)
+    low, high = window.session.dem.z_range
+
+    check("the bundle's elevation is fitted to its own relief",
+          fitted_z is not None
+          and tuple(window.bundle.view.axes[0].get_ylim()) == fitted_z
+          and fitted_z[0] <= window.geoprofiles.z_min()
+          and window.geoprofiles.z_max() <= fitted_z[1],
+          f"{fitted_z} for relief {window.geoprofiles.z_min():.0f}-"
+          f"{window.geoprofiles.z_max():.0f}, DEM {low:.0f}-{high:.0f}")
+
+    if window.single is not None:
+        check("while the drag's panel keeps the whole DEM's",
+              tuple(window.single.view.axes[0].get_ylim())
+              == (low - tool.Z_MARGIN, high + tool.Z_MARGIN))
+
+    kept = window.bundle
+    window.update_bundle()
+
+    check("and the same section again keeps its panels", window.bundle is kept)
+
+    window._fill_explode_menu()
+    entries = [action.text() for action in window.explode_menu.actions()]
+
+    check("the Explode button offers every profile of the bundle",
+          len(entries) == window.num_profiles, ", ".join(entries))
+
+    last = window.num_profiles - 1
+    window.explode(last)
+    app.processEvents()
+
+    exploded = window.exploded[-1] if window.exploded else None
+
+    check("a profile explodes into a window of its own",
+          exploded is not None and len(exploded.view.axes) == 1,
+          exploded.windowTitle() if exploded is not None else "")
+
+    if exploded is not None:
+        label = [t.get_text() for t in exploded.view.axes[0].texts]
+
+        check("labelled with its number in the bundle, not '1'",
+              str(last + 1) in label, str(label))
+
+        check("at the section's exaggeration",
+              exploded.view.axes[0].get_aspect() == 4.0)
+
+        exploded.exaggeration_box.setValue(9.0)
+        app.processEvents()
+
+        check("and with one of its own after that",
+              exploded.view.axes[0].get_aspect() == 9.0
+              and window.bundle.view.axes[0].get_aspect() == 4.0)
+
+        exploded.close()
+        app.processEvents()
+
+        check("closed, it is gone and not hidden", not window.exploded)
+
+    # A bundle that fails says so on the section's window, and calls what is
+    # left on screen what it is.
+    real_compute = window._compute
+    window._compute = lambda count, trace=None: (
+        real_compute(count, trace) if count == 1 else (None, "a refusal")
+    )
+
+    # What a drag and its release run, without the mouse: the frame a drag
+    # draws, then the bundle the release asks for.
+    window.update_single()
+    drawn = window.update_bundle()
+    app.processEvents()
+
+    note = window.section_note.text()
+
+    check("a bundle that fails is said to have, beside the panels",
+          not drawn and "not drawn" in note and "a refusal" in note, note)
+
+    window._compute = real_compute
+    window.update_bundle()
+
+    check("and the note goes once it is drawn", window.section_note.text() == "")
+
+    window.exaggeration_box.setValue(1.0)
 
     window.close()
 

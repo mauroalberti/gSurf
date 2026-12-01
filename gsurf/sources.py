@@ -121,11 +121,32 @@ def open_session(chosen):
     DEM it is what says where we are, but the tool draws it itself. Both ways
     in come through here, so that a command line and a dialog cannot end up
     framing the same files differently.
+
+    Colours picked by hand and categories switched off in an earlier run are
+    added here, being the way in every tool shares: see `palettes`.
     """
+
+    from . import palettes
+
+    settings = palettes.store()
+    vectors = []
+
+    for spec in vectors_of(chosen):
+        where = (spec["path"], spec.get("layer"), spec.get("category_field"))
+        spec = dict(spec, custom_colors=palettes.custom_colors(*where, settings))
+
+        # What was left off last time replaces what the project switches off,
+        # and an empty list is a layer last left with everything on.
+        left_off = palettes.hidden(*where, settings)
+
+        if left_off is not None:
+            spec["hidden"] = left_off
+
+        vectors.append(spec)
 
     return Session.open(
         dem_path=chosen.get("dem"),
-        vectors=vectors_of(chosen),
+        vectors=vectors,
         frame_layers=[chosen[slot] for slot in OWN_DATA_SLOTS if chosen.get(slot)],
     )
 

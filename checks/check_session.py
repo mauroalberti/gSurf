@@ -241,15 +241,90 @@ def main():
         overflow = [t.get_text() for t in view.legend.get_texts() if t.get_text().startswith("+")]
 
         check("the categories past the cut get one entry between them",
-              len(rest) == 3 and overflow == [f"+3 more in {units.role}"],
+              len(rest) == 3
+              and overflow == [f"+3 more in {units.role} (click to list)"],
               f"{len(rest)} past the cut, entry {overflow}")
 
-        units.toggle(rest)
-        check("which switches them together",
-              not any(units.artists[v].get_visible() for v in rest),
-              f"{len(rest)} off at once")
-        check("and brings them back together, not one per click",
+        def entry(prefix):
+            return next(t for t in view.legend.get_texts() if t.get_text().startswith(prefix))
+
+        class Pick:
+            def __init__(self, artist):
+                self.artist = artist
+
+        view._on_legend_pick(Pick(entry("+")))
+        listed = [t.get_text() for t in view.legend.get_texts()]
+        check("which, clicked, lists them in the legend",
+              units.legend_expanded
+              and all(any(text.startswith(str(v)) for text in listed) for v in rest)
+              and any(text.startswith("fewer in") for text in listed),
+              f"{len(listed)} entries")
+        check("and takes nothing off the map doing it",
+              all(units.artists[v].get_visible() for v in rest) and units.hidden == set())
+
+        view._on_legend_pick(Pick(entry(str(rest[0]))))
+        check("each of them then switches on its own",
+              not units.artists[rest[0]].get_visible()
+              and all(units.artists[v].get_visible() for v in rest[1:]))
+        units.toggle((rest[0],))
+
+        view._on_legend_pick(Pick(entry("fewer in")))
+        check("and the same entry folds them back",
+              not units.legend_expanded
+              and [t.get_text() for t in view.legend.get_texts() if t.get_text().startswith("+")]
+              == overflow)
+
+        check("a block of them still switches together",
+              not units.toggle(rest) and not any(units.artists[v].get_visible() for v in rest))
+        check("and comes back together, not one per click",
               units.toggle(rest) and all(units.artists[v].get_visible() for v in rest))
+
+        # -- the right button: the menu, not the switch -------------------------
+        class Click:
+            def __init__(self, button):
+                self.button = button
+
+        class RightPick(Pick):
+            def __init__(self, artist, button=3):
+                super().__init__(artist)
+                self.mouseevent = Click(button)
+
+        opened = []
+        view._category_menu = lambda source, value: opened.append(value)
+        heaviest = units.category_order[0]
+
+        view._on_legend_pick(RightPick(entry(heaviest)))
+        check("a right click on a category opens its menu and switches nothing",
+              opened == [heaviest] and units.hidden == set(), f"{opened}, off {sorted(units.hidden)}")
+
+        opened.clear()
+        view._on_legend_pick(RightPick(entry(units.layer)))
+        view._on_legend_pick(RightPick(entry("+")))
+        check("and on a heading or the '+N more' entry it opens nothing",
+              opened == [] and units.hidden == set(), str(opened))
+        del view._category_menu
+
+        from PyQt6 import QtGui
+
+        original = units.colors[heaviest]
+        QtWidgets.QColorDialog.getColor = staticmethod(
+            lambda *args, **kwargs: QtGui.QColor.fromRgbF(0.2, 0.4, 0.6)
+        )
+        check("the map's legend recolours a category",
+              view.recolour_category(units, heaviest)
+              and tuple(round(c, 3) for c in units.colors[heaviest]) == (0.2, 0.4, 0.6)
+              and units.is_customised(heaviest),
+              str(units.colors[heaviest]))
+        swatch = view.legend.legend_handles[[t.get_text() for t in view.legend.get_texts()]
+                                            .index(next(t.get_text() for t in view.legend.get_texts()
+                                                        if t.get_text().startswith(heaviest)))]
+        check("and its entry is drawn in the new colour",
+              tuple(round(c, 3) for c in swatch.get_facecolor()[:3]) == (0.2, 0.4, 0.6),
+              str(swatch.get_facecolor()))
+
+        view.restore_category(units, heaviest)
+        check("and gives it back its original one",
+              units.colors[heaviest] == original and not units.is_customised(heaviest))
 
         # -- and the way out of the corner ---------------------------------------
         units.toggle((first,))
@@ -275,6 +350,94 @@ def main():
               f"{out.stat().st_size} bytes")
 
         session.close()
+
+        # -- a colour picked by hand outlives the run --------------------------
+        from PyQt6 import QtCore
+
+        from gsurf import palettes
+
+        store = QtCore.QSettings(str(tmp / "palettes.ini"), QtCore.QSettings.Format.IniFormat)
+        spec = dict(vectors[2])
+
+        def reopened(**extra):
+            colours = palettes.custom_colors(
+                spec["path"], spec["layer"], spec["category_field"], store
+            )
+            again = Session.open(vectors=[dict(spec, custom_colors=colours, **extra)])
+            source = again.overlay.sources[0]
+            again.close()
+            return source
+
+        before = reopened()
+        unit = before.category_order[0]
+        other = before.category_order[1]
+        picked = (0.1, 0.2, 0.3)
+
+        before.set_color(unit, picked)
+        palettes.remember(before, unit, before.colors[unit], store)
+        store.sync()
+
+        after = reopened()
+        check("a recoloured unit comes back in its colour next run",
+              after.colors[unit] == picked, str(after.colors[unit]))
+        check("and the units nobody touched keep theirs",
+              after.colors[other] == before.colors[other])
+
+        project = {unit: (0.9, 0.0, 0.0), other: (0.0, 0.9, 0.0)}
+        over = reopened(colors=project)
+        check("the colour picked in gSurf goes over the project's",
+              over.colors[unit] == picked, str(over.colors[unit]))
+        check("while the project still colours what was not picked by hand",
+              over.colors[other] == project[other], str(over.colors[other]))
+
+        check("under another category field the colours are not applied",
+              palettes.custom_colors(spec["path"], spec["layer"], "name", store) == {})
+        check("and nothing is written where there is no store",
+              palettes.remember(before, unit, picked, None) is None)
+
+        # -- and the way back to the original colour ---------------------------
+        over.reset_color(unit)
+        palettes.forget(over, unit, store)
+        check("a restored unit takes the project's colour again",
+              over.colors[unit] == project[unit] and not over.is_customised(unit),
+              str(over.colors[unit]))
+        check("and the next run does not bring the picked one back",
+              reopened(colors=project).colors[unit] == project[unit]
+              and reopened().colors[unit] == before.default_colors[unit])
+
+        # -- what is switched off outlives the run too -------------------------
+        check("a layer nobody switched says nothing about what is off",
+              palettes.hidden(spec["path"], spec["layer"], spec["category_field"], store) is None)
+
+        def reopened_hidden(**extra):
+            left_off = palettes.hidden(spec["path"], spec["layer"], spec["category_field"], store)
+            if left_off is not None:
+                extra["hidden"] = left_off
+            return reopened(**extra)
+
+        live = reopened()
+        live.toggle((other,))
+        palettes.remember_hidden(live, store)
+        check("a unit switched off is still off next run",
+              reopened_hidden().hidden == {other}, str(reopened_hidden().hidden))
+        check("whatever the project says is off",
+              reopened_hidden(hidden=[unit]).hidden == {other})
+
+        live.toggle((other,))
+        palettes.remember_hidden(live, store)
+        check("and a layer left with everything on opens with everything on",
+              reopened_hidden(hidden=[unit]).hidden == set())
+        check("the colours kept beside it are not touched by the switching",
+              palettes.custom_colors(spec["path"], spec["layer"], spec["category_field"], store)
+              == {})
+
+        # An entry written by the first version, colours alone, still reads.
+        import json
+        key = palettes.layer_key(spec["path"], spec["layer"], spec["category_field"])
+        store.setValue(palettes.KEY, json.dumps({key: {unit: list(picked)}}))
+        check("an entry kept before the switches were kept still reads",
+              reopened().colors[unit] == picked
+              and palettes.hidden(spec["path"], spec["layer"], spec["category_field"], store) is None)
 
         # -- with a DEM, the DEM decides ---------------------------------------
         dem_path = synthetic_dem(tmp / "synthetic.tif", side=1200)

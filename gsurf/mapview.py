@@ -188,6 +188,7 @@ class MapView(QtWidgets.QWidget):
         # id: the legend draws copies of the handles it was given, so there is
         # nothing to hang this on but the artists it made.
         self._legend_switches = {}
+        self._legend_columns = 1
 
         # And the same for what a tool draws, which has nowhere else to live.
         self.tool_layers = ToolLayers()
@@ -212,6 +213,7 @@ class MapView(QtWidgets.QWidget):
 
         self.canvas.mpl_connect("draw_event", self._on_draw)
         self.canvas.mpl_connect("pick_event", self._on_legend_pick)
+        self.canvas.mpl_connect("resize_event", self._on_resize)
         self.canvas.mpl_connect("button_press_event", self._on_press)
         self.canvas.mpl_connect("motion_notify_event", self._on_motion)
         self.canvas.mpl_connect("button_release_event", self._on_release)
@@ -379,9 +381,12 @@ class MapView(QtWidgets.QWidget):
             # at normal body size they would not fit in height.
             categorized = self.overlay is not None and self.overlay.is_categorized
             handles = self.legend_handles()
+            fontsize = "x-small" if categorized else "small"
+            self._legend_columns = self._columns_for(len(handles), fontsize)
             style = dict(
                 handles=handles,
-                fontsize="x-small" if categorized else "small",
+                fontsize=fontsize,
+                ncols=self._legend_columns,
                 framealpha=0.85,
             )
 
@@ -397,6 +402,39 @@ class MapView(QtWidgets.QWidget):
         # previous one would be worth nothing now. The draw_event fired from
         # here recaptures it.
         self.canvas.draw()
+
+    def _columns_for(self, count, fontsize):
+        """
+        As many columns as it takes for `count` entries to fit the height.
+
+        One column cut at the bottom of the figure hides the last entries with
+        nothing to say they are there, and a layer opened in full runs to thirty
+        or more. A row is the font plus the legend's spacing between rows; the
+        frame and its padding are allowed a few rows of their own.
+        """
+
+        from matplotlib import rcParams
+        from matplotlib.font_manager import FontProperties
+
+        size = FontProperties(size=fontsize).get_size_in_points()
+        row = size * (1 + rcParams["legend.labelspacing"])
+        height = self.figure.get_figheight() * 72
+
+        rows = max(int(height / row) - 3, 1)
+
+        return max(-(-count // rows), 1)
+
+    def _on_resize(self, event):
+        """Rebuilt only when the height now asks for another number of columns."""
+
+        if self.legend is None:
+            return
+
+        categorized = self.overlay is not None and self.overlay.is_categorized
+        fontsize = "x-small" if categorized else "small"
+
+        if self._columns_for(len(self.legend.legend_handles), fontsize) != self._legend_columns:
+            self.refresh_legend()
 
     def _wire_legend(self, handles):
         """
@@ -438,7 +476,14 @@ class MapView(QtWidgets.QWidget):
                 text.set_color("#9a9a9a")
 
     def _on_legend_pick(self, event):
-        """A click on a legend entry takes its category off the map, or puts it back."""
+        """
+        A click on a legend entry takes its category off the map, or puts it back.
+
+        The left button only. The right one opens the entry's menu, where a
+        category can also be recoloured or given back its original colour --
+        and only a category: a layer's heading, the '+N more' entry and what a
+        tool draws have no one colour to change.
+        """
 
         switch = self._legend_switches.get(id(event.artist))
 
@@ -446,6 +491,17 @@ class MapView(QtWidgets.QWidget):
             return
 
         source, values = switch
+        button = getattr(getattr(event, "mouseevent", None), "button", 1)
+
+        if button == 3:
+            if self._recolourable(source, values):
+                self._category_menu(source, values[0])
+
+            return
+
+        if button != 1:
+            return
+
         source.toggle(values)
 
         # Rebuilt rather than touched up: the rebuild ends in a full draw, and
@@ -453,6 +509,79 @@ class MapView(QtWidgets.QWidget):
         # just been taken off it.
         self.refresh_legend()
         self._report_hidden()
+
+    @staticmethod
+    def _recolourable(source, values):
+        from .vectors import VectorSource
+
+        return (
+            isinstance(source, VectorSource)
+            and len(values) == 1
+            and values[0] in source.colors
+        )
+
+    def _category_menu(self, source, value):
+        from PyQt6 import QtGui
+
+        menu = QtWidgets.QMenu(self)
+        hidden = source.is_hidden((value,))
+
+        def toggle():
+            source.toggle((value,))
+            self.categories_edited()
+
+        menu.addAction("Show" if hidden else "Hide").triggered.connect(toggle)
+        menu.addAction("Change colour...").triggered.connect(
+            lambda: self.recolour_category(source, value)
+        )
+
+        restore = menu.addAction("Restore original colour")
+        restore.setEnabled(source.is_customised(value))
+        restore.triggered.connect(lambda: self.restore_category(source, value))
+
+        menu.exec(QtGui.QCursor.pos())
+
+    def recolour_category(self, source, value, parent=None):
+        """
+        Another colour for a category, picked from the one it has.
+
+        On the layer, so the map and every section take it from the same
+        place, and kept for the next run, where it goes over the project's.
+        Here and not in a tool because both legends ask for it, and the map's
+        is everyone's.
+        """
+
+        from PyQt6 import QtGui
+        from matplotlib.colors import to_rgb
+
+        from . import palettes
+
+        current = QtGui.QColor.fromRgbF(*to_rgb(source.colors[value]))
+        chosen = QtWidgets.QColorDialog.getColor(
+            current, parent or self, f"Colour of {source._legend_label(value, width=60)}"
+        )
+
+        if not chosen.isValid():
+            return False
+
+        source.set_color(value, chosen.getRgbF()[:3])
+        self.categories_edited()
+
+        # Kept at once rather than on the way out: a colour is picked a few
+        # times a session, and a run that ends badly should not lose it.
+        palettes.remember(source, value, source.colors[value], palettes.store())
+
+        return True
+
+    def restore_category(self, source, value):
+        """The colour a category had before it was picked by hand, and forgotten."""
+
+        from . import palettes
+
+        source.reset_color(value)
+        self.categories_edited()
+
+        palettes.forget(source, value, palettes.store())
 
     def show_all_categories(self):
         """
@@ -470,6 +599,19 @@ class MapView(QtWidgets.QWidget):
         self.refresh_legend()
         self._report_hidden()
 
+    def categories_edited(self):
+        """
+        A category was switched or recoloured somewhere other than this legend.
+
+        The section's legend switches the same categories this one does --
+        the state is the layer's, not either legend's -- so the map has to be
+        told, and told the way its own clicks tell it: a rebuilt legend, a full
+        draw for the blitting background, and the count of what is off.
+        """
+
+        self.refresh_legend()
+        self._report_hidden()
+
     def hidden_count(self):
         backdrop = self.overlay.hidden_count() if self.overlay is not None else 0
 
@@ -477,6 +619,16 @@ class MapView(QtWidgets.QWidget):
 
     def _report_hidden(self):
         hidden = self.hidden_count()
+
+        # Every switch on the map or in a section's legend comes through here,
+        # so this is where what is off is kept for the next run.
+        if self.overlay is not None:
+            from . import palettes
+
+            settings = palettes.store()
+
+            for source in self.overlay.sources:
+                palettes.remember_hidden(source, settings)
 
         self.categories_changed.emit(hidden)
         self.status.emit(

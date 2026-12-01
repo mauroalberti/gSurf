@@ -96,6 +96,7 @@ class Session:
                 colors=spec.get("colors"),
                 labels=spec.get("labels"),
                 hidden=spec.get("hidden") or (),
+                custom_colors=spec.get("custom_colors"),
             )
             for spec in specs
         )

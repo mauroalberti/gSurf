@@ -158,8 +158,8 @@ def main():
 
     check("and the numbers are the section, not the profiles computed from it",
           set(stored) == {sections.MARKER, "written", "source", "epsg", "crs",
-                          "trace", "profiles", "offset", "reach", "extent",
-                          "legend"},
+                          "trace", "profiles", "offset", "reach",
+                          "exaggeration", "extent", "legend"},
           ", ".join(k for k in stored if k not in (sections.MARKER, "written")))
 
     print(f"\n-- opened again, on the DEM it was drawn on --")
