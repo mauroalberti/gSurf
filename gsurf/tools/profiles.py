@@ -1807,7 +1807,7 @@ class ProfilesWindow(QtWidgets.QMainWindow):
         # they hold are looked up at every crossing and drawn on the panels.
         # None until `read_contacts`; built once per layer, never per frame.
         self.contacts = None
-        self.contacts_source = None   # (source index, units left out)
+        self.contacts_source = None   # (source index, units left out, line source index)
         self.contacts_shown = True
 
         # Where the units left out are kept between runs; None off-screen, so
@@ -3282,13 +3282,15 @@ class ProfilesWindow(QtWidgets.QMainWindow):
 
         previous = self.contacts_source
         dialog = ContactsDialog(
-            sources, previous=previous, settings=self.contacts_store, parent=self
+            sources, previous=previous, settings=self.contacts_store,
+            lines=self.typed_line_sources(), parent=self,
         )
 
         if dialog.exec() != QtWidgets.QDialog.DialogCode.Accepted:
             return
 
         source_ndx, excluded = dialog.choice()
+        lines_ndx = dialog.line_choice()
         source = self.session.overlay.sources[source_ndx]
 
         progress = QtWidgets.QProgressDialog(
@@ -3309,7 +3311,9 @@ class ProfilesWindow(QtWidgets.QMainWindow):
 
         # A slot: under PyQt6 an exception leaving it is an abort, not a message.
         try:
-            message = self.read_contacts(source_ndx, excluded, progress=tick)
+            message = self.read_contacts(
+                source_ndx, excluded, progress=tick, lines_ndx=lines_ndx
+            )
         except Exception as error:      # noqa: BLE001 -- a slot; see above
             message = f"the contacts could not be read: {error}"
         finally:
@@ -3318,7 +3322,16 @@ class ProfilesWindow(QtWidgets.QMainWindow):
         title = source.layer or source.path.stem
         QtWidgets.QMessageBox.information(self, f"Contacts of {title}", message)
 
-    def read_contacts(self, source_ndx, excluded=(), progress=None):
+    def typed_line_sources(self):
+        """The line layers that say what each line is: `[(index, source)]`."""
+
+        return [
+            (ndx, source) for ndx, source in enumerate(self.session.overlay.sources)
+            if source.role == "lines" and source.frame is not None
+            and "_gsurf_category" in source.frame.columns
+        ]
+
+    def read_contacts(self, source_ndx, excluded=(), progress=None, lines_ndx=None):
         """
         Read the contacts of one polygon layer and draw their planes. Says what came of it.
 
@@ -3349,16 +3362,26 @@ class ProfilesWindow(QtWidgets.QMainWindow):
             stopped.append(True)
             return False
 
+        # The line layer that types the contacts, when one is named: each
+        # plane is then said to be on a fault or on a stratigraphic contact,
+        # as the sheet maps the line at that point.
+        lines = line_column = None
+
+        if lines_ndx is not None:
+            lines = self.session.overlay.sources[lines_ndx].frame
+            line_column = "_gsurf_category"
+
         network = ContactNetwork.build(
             frame, "_gsurf_category", self.session.dem,
-            exclude=sorted(excluded), progress=relay,
+            exclude=sorted(excluded), lines=lines, line_column=line_column,
+            progress=relay,
         )
 
         if stopped:
             return "stopped: nothing was kept, and the section is as it was"
 
         self.contacts = network
-        self.contacts_source = (source_ndx, tuple(sorted(excluded)))
+        self.contacts_source = (source_ndx, tuple(sorted(excluded)), lines_ndx)
 
         # Kept on a read that finished, not on the dialog's OK: a choice that
         # was stopped half-way has not been seen to give anything yet.
@@ -3679,7 +3702,7 @@ class ProfilesWindow(QtWidgets.QMainWindow):
             drawn = [a for a in met if a is not None and a.verdict != "line"]
 
             if met:
-                source_ndx, _ = self.contacts_source
+                source_ndx = self.contacts_source[0]
                 source = self.session.overlay.sources[source_ndx]
 
                 entries.append(
@@ -4125,8 +4148,17 @@ def contact_tip(answer, s, ground, xs, zs):
         f"{(s1 - s0) / 1000.0:.2f} km of its {contact.length / 1000.0:.2f}",
     ]
 
-    if contact.kind:
-        lines.append(f"mapped as: {contact.kind}")
+    # What the sheet maps at this point, and the contact's majority beside it
+    # only where the two differ: a plane on a fault stretch of a mostly
+    # stratigraphic boundary is a plane on a fault.
+    if answer.kind:
+        lines.append(f"mapped here as: {answer.kind}")
+
+        if contact.kind and contact.kind != answer.kind:
+            share = contact.kinds[contact.kind] / max(sum(contact.kinds.values()), 1e-9)
+            lines.append(f"  (the contact is mostly {contact.kind}, {100 * share:.0f}%)")
+    elif contact.kind:
+        lines.append(f"mapped as: {contact.kind} (most of the contact)")
 
     lines.append(f"{s / 1000.0:.2f} km along, ground at {ground:.0f} m")
 
@@ -4144,13 +4176,25 @@ class ContactsDialog(QtWidgets.QDialog):
     every unit of the layer, and the person who knows the map unticks or ticks.
     """
 
-    def __init__(self, sources, previous=None, settings=None, parent=None):
+    def __init__(self, sources, previous=None, settings=None, lines=(), parent=None):
         super().__init__(parent)
 
         self.setWindowTitle("Read contacts off the polygons")
         self.sources = sources
         self.previous = previous
         self.settings = settings
+        self.lines = list(lines)
+
+        # Which line layer says what each contact is mapped as. A CARG sheet
+        # keeps its typed lines beside its polygons in one file, so the layer
+        # from the polygons' own file is offered first; failing that, none --
+        # labelling the contacts of one map with another map's faults would be
+        # matching lines that were never drawn as the same thing.
+        self.lines_box = QtWidgets.QComboBox()
+        self.lines_box.addItem("(none)", None)
+
+        for ndx, source in self.lines:
+            self.lines_box.addItem(source.layer or source.path.stem, ndx)
 
         self.layer_box = QtWidgets.QComboBox()
 
@@ -4191,6 +4235,10 @@ class ContactsDialog(QtWidgets.QDialog):
         layout.addWidget(explanation)
         layout.addWidget(self.provenance)
         layout.addWidget(self.units, stretch=1)
+
+        if self.lines:
+            layout.addWidget(QtWidgets.QLabel("line types from"))
+            layout.addWidget(self.lines_box)
         layout.addWidget(buttons)
 
         self.layer_box.currentIndexChanged.connect(self._fill)
@@ -4237,6 +4285,7 @@ class ContactsDialog(QtWidgets.QDialog):
             )
 
         self.provenance.setText(said)
+        self._pick_lines(source_ndx, source)
         self.units.clear()
 
         for name in names:
@@ -4251,6 +4300,27 @@ class ContactsDialog(QtWidgets.QDialog):
                 QtCore.Qt.CheckState.Checked if ticked else QtCore.Qt.CheckState.Unchecked
             )
             self.units.addItem(item)
+
+    def _pick_lines(self, source_ndx, source):
+        """This run's line layer if there was one, else the polygons' own file's."""
+
+        wanted = None
+
+        if self.previous is not None and self.previous[0] == source_ndx and len(self.previous) > 2:
+            wanted = self.previous[2]
+        else:
+            for ndx, lines in self.lines:
+                if Path(lines.path).resolve() == Path(source.path).resolve():
+                    wanted = ndx
+                    break
+
+        at = self.lines_box.findData(wanted)
+        self.lines_box.setCurrentIndex(at if at >= 0 else 0)
+
+    def line_choice(self):
+        """The index of the line source that types the contacts, or None."""
+
+        return self.lines_box.currentData()
 
     def choice(self):
         """`(source index, the names of the units left out)`."""

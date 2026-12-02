@@ -328,6 +328,7 @@ class ContactAttitude:
     run: tuple                  # (s0, s1) the verdict holds over
     window: float = 0.0         # the window length it was read at
     lever: float = 0.0          # metres the window stands off straight: what the gate judged
+    kind: str = None            # the line type mapped at this point, if lines were given
 
 
 def unit_polygons(frame, column, exclude=()):
@@ -491,7 +492,8 @@ class ContactNetwork:
     question a section asks at each crossing and is a spatial lookup.
     """
 
-    def __init__(self, contacts, gate, sigma=None, seconds=0.0, excluded=()):
+    def __init__(self, contacts, gate, sigma=None, seconds=0.0, excluded=(),
+                 lines=None, line_column=None):
         import shapely
 
         self.contacts = contacts
@@ -502,6 +504,22 @@ class ContactNetwork:
 
         self._paths = np.array([c.path for c in contacts], dtype=object)
         self._tree = shapely.STRtree(self._paths) if contacts else None
+
+        # The typed lines, kept for `kind_at`: what is mapped *at a point* of
+        # a contact, which a contact's own `kind` -- its majority -- is not.
+        self._lines = self._kinds = self._line_tree = None
+
+        if lines is not None and line_column is not None and len(lines):
+            kept = [
+                (geometry, str(kind))
+                for geometry, kind in zip(lines.geometry, lines[line_column])
+                if geometry is not None and not geometry.is_empty
+            ]
+
+            if kept:
+                self._lines = np.array([g for g, _ in kept], dtype=object)
+                self._kinds = [k for _, k in kept]
+                self._line_tree = shapely.STRtree(self._lines)
 
     @classmethod
     def build(cls, frame, column, dem, exclude=(), lines=None, line_column=None,
@@ -543,7 +561,7 @@ class ContactNetwork:
 
         return cls(
             contacts, gate, sigma=sigma, seconds=perf_counter() - started,
-            excluded=exclude,
+            excluded=exclude, lines=lines, line_column=line_column,
         )
 
     def at(self, x, y, near=NEAR):
@@ -568,7 +586,7 @@ class ContactNetwork:
 
         contact = self.contacts[int(index[0])]
 
-        return self._answer(contact, float(contact.path.project(point)))
+        return self._answer(contact, float(contact.path.project(point)), point)
 
     def crossings(self, start, end):
         """
@@ -607,14 +625,35 @@ class ContactNetwork:
                     float(line.project(point)),
                     float(point.x),
                     float(point.y),
-                    self._answer(contact, float(contact.path.project(point))),
+                    self._answer(contact, float(contact.path.project(point)), point),
                 ))
 
         out.sort(key=lambda item: item[0])
 
         return out
 
-    def _answer(self, contact, s):
+    def kind_at(self, x, y, near=SNAP * 3):
+        """
+        The line type mapped within `near` of a point, the nearest, or None.
+
+        Asked at the crossing and not of the contact, because a contact is the
+        boundary between two units wherever it runs and is mapped as several
+        things along that: on the Lauria sheet a boundary between two units is
+        a stratigraphic contact for a kilometre and a normal fault for the next.
+        The plane a section is shown at the crossing belongs to what is mapped
+        there.
+        """
+
+        import shapely
+
+        if self._line_tree is None:
+            return None
+
+        index = self._line_tree.query_nearest(shapely.Point(x, y), max_distance=near)
+
+        return self._kinds[int(index[0])] if len(index) else None
+
+    def _answer(self, contact, s, point=None):
         """What `contact` holds `s` metres along itself, or None."""
 
         reading = contact.reading
@@ -642,6 +681,7 @@ class ContactNetwork:
             run=run,
             window=length,
             lever=window.spread,
+            kind=self.kind_at(point.x, point.y) if point is not None else None,
         )
 
     def describe(self):

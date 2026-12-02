@@ -107,7 +107,41 @@ def build(folder):
     return path, frame
 
 
-def section_check(folder, dem_path, frame, held):
+def typed_halves(contacts):
+    """
+    Each contact as two typed lines: a fault up to its middle, stratigraphic after.
+
+    So that what is mapped at a point is not what is mapped over most of the
+    contact half the time, and a label taken off the contact's majority would
+    be wrong on one side or the other.
+    """
+
+    import geopandas as gpd
+    from shapely.ops import substring
+
+    kinds, geoms = [], []
+
+    for contact in contacts:
+        middle = contact.length / 2.0
+        kinds += ["fault", "stratigraphic"]
+        geoms += [substring(contact.path, 0.0, middle),
+                  substring(contact.path, middle, contact.length)]
+
+    return gpd.GeoDataFrame({"kind": kinds}, geometry=geoms, crs="EPSG:25833")
+
+
+def expected_kind(contacts, x, y):
+    """Which half of its contact a point is on, as `typed_halves` typed it."""
+
+    import shapely
+
+    point = shapely.Point(x, y)
+    contact = min(contacts, key=lambda c: c.path.distance(point))
+
+    return "fault" if contact.path.project(point) < contact.length / 2.0 else "stratigraphic"
+
+
+def section_check(folder, dem_path, frame, held, contacts):
     """
     The same map opened in the sections tool, read, and crossed down the dip.
 
@@ -126,11 +160,14 @@ def section_check(folder, dem_path, frame, held):
 
     units_path = Path(folder) / "units.gpkg"
     frame.to_file(units_path, layer="units", driver="GPKG")
+    typed_halves(contacts).to_file(units_path, layer="lines", driver="GPKG")
 
     session = Session.open(
         dem_path=str(dem_path),
         vectors=[dict(path=str(units_path), role="polygons", layer="units",
-                      category_field="unit")],
+                      category_field="unit"),
+                 dict(path=str(units_path), role="lines", layer="lines",
+                      category_field="kind")],
     )
     window = tool.ProfilesWindow(session, num_profiles=3, offset=200.0)
 
@@ -139,7 +176,17 @@ def section_check(folder, dem_path, frame, held):
             ndx for ndx, src in enumerate(session.overlay.sources) if src.role == "polygons"
         )
 
-        dialog = tool.ContactsDialog([(source_ndx, session.overlay.sources[source_ndx])])
+        dialog = tool.ContactsDialog(
+            [(source_ndx, session.overlay.sources[source_ndx])],
+            lines=window.typed_line_sources(),
+        )
+        lines_ndx = dialog.line_choice()
+        check(
+            "the dialog offers the typed lines of the polygons' own file",
+            lines_ndx is not None
+            and session.overlay.sources[lines_ndx].layer == "lines",
+            str(lines_ndx),
+        )
         _, guessed = dialog.choice()
         check(
             "the dialog ticks the landslide, and only it",
@@ -147,11 +194,22 @@ def section_check(folder, dem_path, frame, held):
             str(guessed),
         )
 
-        said = window.read_contacts(source_ndx, guessed)
+        said = window.read_contacts(source_ndx, guessed, lines_ndx=lines_ndx)
         check(
             "reading the contacts says what held",
             window.contacts is not None and "held" in said,
             said.splitlines()[0],
+        )
+
+        longest = max(window.contacts.contacts, key=lambda c: c.length)
+        quarter = longest.path.interpolate(0.25, normalized=True)
+        three = longest.path.interpolate(0.75, normalized=True)
+        check(
+            "one contact is mapped as a fault on one half and stratigraphic on the other",
+            window.contacts.kind_at(quarter.x, quarter.y) == "fault"
+            and window.contacts.kind_at(three.x, three.y) == "stratigraphic",
+            f"{window.contacts.kind_at(quarter.x, quarter.y)} / "
+            f"{window.contacts.kind_at(three.x, three.y)}",
         )
 
         az = math.radians(DIP_DIRECTION)
@@ -196,6 +254,19 @@ def section_check(folder, dem_path, frame, held):
             tip is not None and "Lower | Upper" in tip and "towards the end" in tip
             and abs(float(tip.split("plane ")[1].split("/")[0]) - DIP_DIRECTION) < 5.0,
             (tip or "nothing").replace("\n", " / "),
+        )
+
+        if down:
+            _, at, _, _, _ = down[0]
+            coords = window.geoprofiles.profilers.lines[1].coords
+            crossing = [c for c in window.contacts.crossings(coords[0], coords[-1])
+                        if abs(c[0] - at) < 1.0][0]
+            wanted_kind = expected_kind(contacts, crossing[1], crossing[2])
+        check(
+            "the tooltip says what the sheet maps at the crossing, not on most of the contact",
+            tip is not None and f"mapped here as: {wanted_kind}" in (tip or ""),
+            f"wanted {wanted_kind}: "
+            + (tip or "nothing").split("mapped")[-1].replace("\n", " / "),
         )
 
         if down:
@@ -394,7 +465,7 @@ def main():
             network.at(*far) is None,
         )
 
-        section_check(folder, path, frame, held)
+        section_check(folder, path, frame, held, contacts)
 
     print()
 
