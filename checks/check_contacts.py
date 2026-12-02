@@ -315,6 +315,8 @@ def section_check(folder, dem_path, frame, held, contacts):
 
         remembering_check(folder, window, source_ndx)
         keeping_check(folder, window, session, source_ndx, lines_ndx)
+        points_check(window)
+        switches_check(window, session)
         numbers_check(window)
 
     finally:
@@ -463,6 +465,82 @@ def keeping_check(folder, window, session, source_ndx, lines_ndx):
     finally:
         other.close()
         other.deleteLater()
+
+
+def points_check(window):
+    """The map's points are the panels' segments, one for one, and switch off alone."""
+
+    window.update_bundle()
+
+    drawn = []
+    for ndx, ax in enumerate(window.bundle.view.axes):
+        for answer, _s, _z, _xs, _zs in window.contact_marks(window.geoprofiles, ndx, ax):
+            drawn.append(answer.verdict)
+
+    held = len(window.contact_points_held.get_xdata())
+    loose = len(window.contact_points_loose.get_xdata())
+    check(
+        "a point on the map for every plane drawn in a panel, filled held and hollow loose",
+        drawn and held == drawn.count("held") and loose == drawn.count("loose"),
+        f"{held} held + {loose} loose points, {len(drawn)} segments",
+    )
+
+    labels = [h.get_label() for h in window.map_view.legend_handles()]
+    check("the map's legend explains the points", "contact plane, held" in labels)
+
+    window.map_contacts_action.setChecked(False)
+    check(
+        "switched off on the map, the points go and the panels keep their planes",
+        len(window.contact_points_held.get_xdata()) == 0
+        and "contact plane, held" not in [h.get_label() for h in window.map_view.legend_handles()]
+        and any(len(window.contact_marks(window.geoprofiles, n, ax))
+                for n, ax in enumerate(window.bundle.view.axes)),
+    )
+    window.map_contacts_action.setChecked(True)
+
+
+def switches_check(window, session):
+    """Both switches, left off, come back off with the reading; a fresh read turns them on."""
+
+    from gsurf.tools import profiles as tool
+
+    # Read again first: `keeping_check` touched the polygons, so the reading
+    # in the cache is the old one's, and nothing would be put back at all.
+    source_ndx, excluded, lines_ndx = window.contacts_source
+    window.read_contacts(source_ndx, excluded, lines_ndx=lines_ndx)
+
+    window.show_contacts_action.setChecked(False)
+    window.map_contacts_action.setChecked(False)
+
+    other = tool.ProfilesWindow(session, num_profiles=3, offset=200.0)
+
+    try:
+        other.contacts_store, other.contacts_cache = window.contacts_store, window.contacts_cache
+        other.restore_contact_switches()
+        back = other.reload_contacts()
+        other.trace = list(window.trace)
+        other.update_bundle()
+
+        segments = sum(
+            line.get_color() == "black" and len(line.get_xdata()) == 2
+            for ax in other.bundle.view.axes for line in ax.lines
+        )
+        check(
+            "left off in both, the next window puts the reading back with both off",
+            back and not other.show_contacts_action.isChecked()
+            and not other.map_contacts_action.isChecked()
+            and segments == 0 and len(other.contact_points_held.get_xdata()) == 0,
+            f"reloaded {back}, {segments} segments",
+        )
+    finally:
+        other.close()
+        other.deleteLater()
+
+    window.read_contacts(source_ndx, excluded, lines_ndx=lines_ndx)
+    check(
+        "a reading asked for turns both back on",
+        window.show_contacts_action.isChecked() and window.map_contacts_action.isChecked(),
+    )
 
 
 def numbers_check(window):

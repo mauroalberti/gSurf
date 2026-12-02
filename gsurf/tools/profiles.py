@@ -224,6 +224,11 @@ CONTACT_SEGMENT_SHARE = 1.0 / 20.0
 # points: clear of the handle's 7-point marker, near enough to be its line's.
 PROFILE_NUMBER_OFFSET_PT = 13.0
 
+# Under the tool's settings: whether the planes were left on, in the sections
+# and on the map.
+CONTACTS_SHOWN_KEY = "contacts_shown"
+CONTACTS_ON_MAP_KEY = "contacts_on_map"
+
 # Under the tool's settings: which reading to put back when it next opens.
 LAST_CONTACTS_KEY = "contacts_last"
 
@@ -1816,13 +1821,15 @@ class ProfilesWindow(QtWidgets.QMainWindow):
         # None until `read_contacts`; built once per layer, never per frame.
         self.contacts = None
         self.contacts_source = None   # (source index, units left out, line source index)
-        self.contacts_shown = True
+        self.contacts_shown = True    # the planes on the section's panels
+        self.contacts_on_map = True   # and the points where they are, on the map
 
         # Where the units left out are kept between runs; None off-screen, so
         # that the checks neither read a real run's choice nor leave one. The
         # readings themselves go in the cache, by the same rule.
         self.contacts_store = settings_for(SETTINGS_NAME)
         self.contacts_cache = contacts_cache_dir()
+        self.restore_contact_switches()
 
         # On, because a section whose colours are not explained anywhere is
         # what the legend was added for; off is for the run where the section
@@ -2180,7 +2187,7 @@ class ProfilesWindow(QtWidgets.QMainWindow):
         )
         menu.addAction(self.read_contacts_action)
 
-        self.show_contacts_action = QtGui.QAction("Show contact &planes", self)
+        self.show_contacts_action = QtGui.QAction("Show contact planes in the &sections", self)
         self.show_contacts_action.setCheckable(True)
         self.show_contacts_action.setChecked(self.contacts_shown)
         self.show_contacts_action.setEnabled(False)
@@ -2190,6 +2197,22 @@ class ProfilesWindow(QtWidgets.QMainWindow):
         )
         self.show_contacts_action.toggled.connect(self._show_contacts)
         menu.addAction(self.show_contacts_action)
+
+        # On the map apart from on the section, because the two are for
+        # different moments: the points are for finding on the map the plane
+        # being looked at in a panel, and over a dense sheet they are a
+        # scatter one wants off while reading the units.
+        self.map_contacts_action = QtGui.QAction("Show contact planes on the &map", self)
+        self.map_contacts_action.setCheckable(True)
+        self.map_contacts_action.setChecked(self.contacts_on_map)
+        self.map_contacts_action.setEnabled(False)
+        self.map_contacts_action.setToolTip(
+            "A point on the map where each profile crosses a contact that holds "
+            "a plane: filled where it holds, hollow where it is loose -- the "
+            "same crossings the section draws a segment at."
+        )
+        self.map_contacts_action.toggled.connect(self._show_contacts_on_map)
+        menu.addAction(self.map_contacts_action)
 
     # -- the section as a file ---------------------------------------------
 
@@ -2483,6 +2506,17 @@ class ProfilesWindow(QtWidgets.QMainWindow):
         # and a removed artist would be drawn from a list that still held it.
         self.profile_numbers = []
 
+        # Where the bundle crosses a contact that holds a plane: the section's
+        # segments, found on the map. Black as they are, white-edged to stand
+        # off the polygons; filled for held and hollow for loose, the map
+        # having no dashes to say it with.
+        self.contact_points_held = self.map_view.add_animated(
+            axes.add_line(Line2D([], [], **contact_point_style(held=True)))
+        )
+        self.contact_points_loose = self.map_view.add_animated(
+            axes.add_line(Line2D([], [], **contact_point_style(held=False)))
+        )
+
         # The reach drawn where it is decided. A trace is on the map as a thin
         # backdrop line if it was opened as one, but the part of it a plane is
         # held to speak for is not in any layer -- it is the number in the
@@ -2541,6 +2575,15 @@ class ProfilesWindow(QtWidgets.QMainWindow):
                     self.reach_lines,
                 )
             )
+
+        # Explained but not switched here: `Section > Show contact planes on
+        # the map` is the switch, and it is kept between runs, which a legend
+        # entry's state is not. Two switches for one thing would disagree.
+        if self.contacts is not None and self.contacts_on_map:
+            handles.append(Line2D([], [], label="contact plane, held",
+                                  **contact_point_style(held=True)))
+            handles.append(Line2D([], [], label="contact plane, loose",
+                                  **contact_point_style(held=False)))
 
         return handles
 
@@ -3445,14 +3488,54 @@ class ProfilesWindow(QtWidgets.QMainWindow):
             f"over the ground to fix one." + saved_note
         )
 
-    def _take_contacts(self, network, source_ndx, excluded, lines_ndx):
-        """A network made the one the section draws."""
+    def _take_contacts(self, network, source_ndx, excluded, lines_ndx, fresh=True):
+        """
+        A network made the one the section draws.
+
+        `fresh` is a reading somebody has just asked for, and it is switched
+        on wherever it was off: asking for the planes and getting a section
+        without them would read as the reading having failed. Put back on
+        opening, it comes up as it was left -- off, if that is how it was left.
+        """
 
         self.contacts = network
         self.contacts_source = (source_ndx, tuple(sorted(excluded)), lines_ndx)
-        self.show_contacts_action.setEnabled(True)
-        self.show_contacts_action.setChecked(True)
+
+        for action in (self.show_contacts_action, self.map_contacts_action):
+            action.setEnabled(True)
+
+        # Blocked, so that setting both does not redraw twice; the redraw below
+        # does it once, and the switches are written once with it.
+        with _silent_signals(self.show_contacts_action, self.map_contacts_action):
+            if fresh:
+                self.contacts_shown = self.contacts_on_map = True
+
+            self.show_contacts_action.setChecked(self.contacts_shown)
+            self.map_contacts_action.setChecked(self.contacts_on_map)
+
+        self._keep_contact_switches()
+        self.map_view.refresh_legend()
         self._redraw_contacts()
+
+    def restore_contact_switches(self):
+        """Whether the planes were left on, in the sections and on the map."""
+
+        if self.contacts_store is None:
+            return
+
+        self.contacts_shown = bool(
+            self.contacts_store.value(CONTACTS_SHOWN_KEY, True, type=bool)
+        )
+        self.contacts_on_map = bool(
+            self.contacts_store.value(CONTACTS_ON_MAP_KEY, True, type=bool)
+        )
+
+    def _keep_contact_switches(self):
+        if self.contacts_store is None:
+            return
+
+        self.contacts_store.setValue(CONTACTS_SHOWN_KEY, self.contacts_shown)
+        self.contacts_store.setValue(CONTACTS_ON_MAP_KEY, self.contacts_on_map)
 
     def _contacts_key(self, source_ndx, excluded, lines_ndx):
         """
@@ -3578,16 +3661,27 @@ class ProfilesWindow(QtWidgets.QMainWindow):
         if network is None:
             return False
 
-        self._take_contacts(network, source_ndx, excluded, lines_ndx)
+        self._take_contacts(network, source_ndx, excluded, lines_ndx, fresh=False)
 
         return True
 
     def _show_contacts(self, shown):
         self.contacts_shown = bool(shown)
+        self._keep_contact_switches()
+        self._redraw_contacts()
+
+    def _show_contacts_on_map(self, shown):
+        self.contacts_on_map = bool(shown)
+        self._keep_contact_switches()
+        self.map_view.refresh_legend()
         self._redraw_contacts()
 
     def _redraw_contacts(self):
-        """The panel on show redrawn, and the exploded profiles rebuilt."""
+        """The panel on show redrawn, the exploded profiles rebuilt, the map's points moved."""
+
+        if self.geoprofiles is not None:
+            self._draw_contact_points(self.geoprofiles)
+            self.map_view.blit()
 
         current = self.stack.currentWidget()
 
@@ -3998,6 +4092,7 @@ class ProfilesWindow(QtWidgets.QMainWindow):
         computed = perf_counter()
 
         self._draw_bundle_outline(geoprofiles)
+        self._draw_contact_points(geoprofiles)
         self._draw_reach()
 
         # The hand has stopped, so this one can be fitted to the section that
@@ -4101,6 +4196,35 @@ class ProfilesWindow(QtWidgets.QMainWindow):
             path[ndx * 3 + 1] = coords[-1, :2]
 
         self.bundle_lines.set_data(path[:, 0], path[:, 1])
+
+    def _draw_contact_points(self, geoprofiles):
+        """
+        A point at every crossing the section draws a plane at, on every profile.
+
+        The same crossings `contact_marks` draws -- held and loose, never line --
+        off the same lookup, so a point on the map is a segment in a panel and
+        the other way round.
+        """
+
+        held, loose = [], []
+
+        if self.contacts is not None and self.contacts_on_map and geoprofiles is not None:
+            for line in geoprofiles.profilers.lines:
+                coords = line.coords
+
+                for _s, x, y, answer in self.contacts.crossings(coords[0], coords[-1]):
+                    if answer is None or answer.verdict == "line":
+                        continue
+
+                    (held if answer.verdict == "held" else loose).append((x, y))
+
+        for artist, points in ((self.contact_points_held, held),
+                               (self.contact_points_loose, loose)):
+            if points:
+                xs, ys = zip(*points)
+                artist.set_data(xs, ys)
+            else:
+                artist.set_data([], [])
 
     def _draw_profile_numbers(self, lines):
         """
@@ -4291,6 +4415,30 @@ def _dock_style():
         markersize=6,
         segment_scale_factor=20.0,
     )
+
+
+def contact_point_style(held):
+    """How a crossing that holds a plane is marked on the map: filled, or hollow if loose."""
+
+    return dict(
+        linestyle="None", marker="o", markersize=5.5 if held else 5.0,
+        markerfacecolor="black" if held else "white",
+        markeredgecolor="white" if held else "black",
+        markeredgewidth=0.9 if held else 1.2, zorder=8,
+    )
+
+
+@contextmanager
+def _silent_signals(*objects):
+    """Signals of `objects` blocked for the duration, put back as they were."""
+
+    was = [obj.blockSignals(True) for obj in objects]
+
+    try:
+        yield
+    finally:
+        for obj, state in zip(objects, was):
+            obj.blockSignals(state)
 
 
 def file_stamp(path):
