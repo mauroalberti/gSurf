@@ -1810,6 +1810,10 @@ class ProfilesWindow(QtWidgets.QMainWindow):
         self.contacts_source = None   # (source index, units left out)
         self.contacts_shown = True
 
+        # Where the units left out are kept between runs; None off-screen, so
+        # that the checks neither read a real run's choice nor leave one.
+        self.contacts_store = settings_for(SETTINGS_NAME)
+
         # On, because a section whose colours are not explained anywhere is
         # what the legend was added for; off is for the run where the section
         # window is a figure being got ready rather than something being read.
@@ -3277,7 +3281,9 @@ class ProfilesWindow(QtWidgets.QMainWindow):
             return
 
         previous = self.contacts_source
-        dialog = ContactsDialog(sources, previous=previous, parent=self)
+        dialog = ContactsDialog(
+            sources, previous=previous, settings=self.contacts_store, parent=self
+        )
 
         if dialog.exec() != QtWidgets.QDialog.DialogCode.Accepted:
             return
@@ -3353,6 +3359,16 @@ class ProfilesWindow(QtWidgets.QMainWindow):
 
         self.contacts = network
         self.contacts_source = (source_ndx, tuple(sorted(excluded)))
+
+        # Kept on a read that finished, not on the dialog's OK: a choice that
+        # was stopped half-way has not been seen to give anything yet.
+        from gsurf.contacts import keep_exclusions
+
+        keep_exclusions(
+            source.path, source.layer, source.category_field,
+            excluded, {str(v) for v in frame["_gsurf_category"].dropna()},
+            self.contacts_store,
+        )
         self.show_contacts_action.setEnabled(True)
         self.show_contacts_action.setChecked(True)
         self._redraw_contacts()
@@ -4112,12 +4128,13 @@ class ContactsDialog(QtWidgets.QDialog):
     every unit of the layer, and the person who knows the map unticks or ticks.
     """
 
-    def __init__(self, sources, previous=None, parent=None):
+    def __init__(self, sources, previous=None, settings=None, parent=None):
         super().__init__(parent)
 
         self.setWindowTitle("Read contacts off the polygons")
         self.sources = sources
         self.previous = previous
+        self.settings = settings
 
         self.layer_box = QtWidgets.QComboBox()
 
@@ -4148,7 +4165,15 @@ class ContactsDialog(QtWidgets.QDialog):
             layout.addWidget(QtWidgets.QLabel("polygon layer"))
             layout.addWidget(self.layer_box)
 
+        # Where the ticks came from: a choice made before is not a guess, and
+        # the person deciding whether to look through the list should know
+        # which of the two they are looking at.
+        self.provenance = QtWidgets.QLabel()
+        self.provenance.setWordWrap(True)
+        self.provenance.setStyleSheet("color: #555;")
+
         layout.addWidget(explanation)
+        layout.addWidget(self.provenance)
         layout.addWidget(self.units, stretch=1)
         layout.addWidget(buttons)
 
@@ -4165,23 +4190,45 @@ class ContactsDialog(QtWidgets.QDialog):
         source_ndx = self.layer_box.currentData()
         source = dict(self.sources)[source_ndx]
 
-        remembered = None
-        if self.previous is not None and self.previous[0] == source_ndx:
-            remembered = set(self.previous[1])
-
-        self.units.clear()
+        from gsurf.contacts import kept_exclusions
 
         if "_gsurf_category" in source.frame.columns:
             names = sorted({str(v) for v in source.frame["_gsurf_category"].dropna()})
         else:
             names = []
 
+        # This run's choice first, then the last run's, then the guess. A
+        # choice covers the units it was made over; one the layer has gained
+        # since is guessed, and said to be.
+        if self.previous is not None and self.previous[0] == source_ndx:
+            excluded, seen = set(self.previous[1]), set(names)
+            said = "Ticked as you read them last."
+        else:
+            kept = kept_exclusions(
+                source.path, source.layer, source.category_field, self.settings
+            )
+            excluded, seen = kept if kept is not None else (set(), set())
+            said = "Ticked as you left them last time." if kept else (
+                "Ticked by a guess at their names: check them."
+            )
+
+        new = [name for name in names if name not in seen]
+
+        if seen and new:
+            said += (
+                f" {len(new)} unit(s) not there then, ticked by a guess at "
+                f"their names: {', '.join(new[:4])}{'...' if len(new) > 4 else ''}"
+            )
+
+        self.provenance.setText(said)
+        self.units.clear()
+
         for name in names:
             item = QtWidgets.QListWidgetItem(name)
             item.setFlags(item.flags() | QtCore.Qt.ItemFlag.ItemIsUserCheckable)
 
             ticked = (
-                name in remembered if remembered is not None
+                name in excluded if name in seen
                 else bool(SURFICIAL_UNITS.search(name))
             )
             item.setCheckState(

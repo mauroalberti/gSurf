@@ -55,6 +55,7 @@ planes out beside compass readings has to convert first, as `fits` does.
 
 from __future__ import annotations
 
+import json
 from collections import defaultdict
 from dataclasses import dataclass, field, replace
 from time import perf_counter
@@ -79,6 +80,75 @@ NEAR = 5.0
 # The lever floor a contact's window must clear to carry a plane, in metres of
 # RMS departure from straight. See the module's docstring for where it comes from.
 MIN_LEVER = 40.0
+
+
+# -- which units were left out, kept from one run to the next ---------------
+
+# Under the sections tool's own settings: the exclusions are asked for there.
+EXCLUDED_KEY = "contacts_excluded"
+
+
+def kept_exclusions(path, layer, category_field, settings):
+    """
+    The units left out of this layer last time, as `(excluded, seen)`, or None.
+
+    `seen` is every unit the layer had when the choice was made, and it is what
+    lets a choice survive the layer being edited: a unit in `seen` was looked
+    at and ticked or not, so the choice stands; a unit that is not in it has
+    never been looked at, and gets the guess at its name like any unit of a
+    layer read for the first time. Keeping only the ticked ones would have no
+    way to tell "kept in" from "not there yet".
+
+    The layer is known as `palettes` knows it -- file, layer, category field --
+    for the same reason: the units are values of one column, and under another
+    column the list is about values that are not there.
+    """
+
+    from .palettes import layer_key
+
+    if settings is None or not category_field:
+        return None
+
+    try:
+        kept = json.loads(settings.value(EXCLUDED_KEY, "") or "{}")
+    except (TypeError, ValueError):
+        return None
+
+    entry = kept.get(layer_key(path, layer, category_field)) if isinstance(kept, dict) else None
+
+    if not isinstance(entry, dict):
+        return None
+
+    excluded, seen = entry.get("excluded"), entry.get("seen")
+
+    if not isinstance(excluded, list) or not isinstance(seen, list):
+        return None
+
+    return {str(v) for v in excluded}, {str(v) for v in seen}
+
+
+def keep_exclusions(path, layer, category_field, excluded, seen, settings):
+    """Keeps which units of this layer were left out, and which were looked at."""
+
+    from .palettes import layer_key
+
+    if settings is None or not category_field:
+        return
+
+    try:
+        kept = json.loads(settings.value(EXCLUDED_KEY, "") or "{}")
+    except (TypeError, ValueError):
+        kept = {}
+
+    if not isinstance(kept, dict):
+        kept = {}
+
+    kept[layer_key(path, layer, category_field)] = dict(
+        excluded=sorted(str(v) for v in excluded),
+        seen=sorted(str(v) for v in seen),
+    )
+
+    settings.setValue(EXCLUDED_KEY, json.dumps(kept))
 
 
 @dataclass

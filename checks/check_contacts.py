@@ -219,10 +219,75 @@ def section_check(folder, dem_path, frame, held):
         )
         check("switched off, they leave the panels", gone)
 
+        remembering_check(folder, window, source_ndx)
+
     finally:
         window.close()
         window.deleteLater()
         app.processEvents()
+
+
+def remembering_check(folder, window, source_ndx):
+    """
+    The units left out, kept for the next run -- and a unit added since, guessed.
+
+    The store is a file of its own: off-screen the window keeps nothing, which
+    is what the checks rely on everywhere else, so this one is handed a store
+    to exercise the keeping itself.
+    """
+
+    from PyQt6 import QtCore
+
+    from gsurf.contacts import keep_exclusions, kept_exclusions
+    from gsurf.tools import profiles as tool
+
+    store = QtCore.QSettings(
+        str(Path(folder) / "sections.ini"), QtCore.QSettings.Format.IniFormat
+    )
+    window.contacts_store = store
+    source = window.session.overlay.sources[source_ndx]
+    where = (source.path, source.layer, source.category_field)
+
+    def asked():
+        return tool.ContactsDialog([(source_ndx, source)], settings=store)
+
+    dialog = asked()
+    check(
+        "with nothing kept, the dialog guesses and says so",
+        dialog.choice()[1] == ["Landslide"] and "guess" in dialog.provenance.text(),
+    )
+
+    # The landslide given back, and read: the next run starts from that.
+    window.read_contacts(source_ndx, [])
+    check(
+        "a finished read keeps what was left out, and what was looked at",
+        kept_exclusions(*where, store) == (set(), {"Landslide", "Lower", "Upper"}),
+        str(kept_exclusions(*where, store)),
+    )
+
+    dialog = asked()
+    check(
+        "the next run's dialog ticks as it was left, not as it guesses",
+        dialog.choice()[1] == [] and "left them" in dialog.provenance.text(),
+        f"{dialog.choice()[1]}: {dialog.provenance.text()}",
+    )
+
+    # As though the landslide had been drawn into the layer since.
+    keep_exclusions(*where, [], ["Lower", "Upper"], store)
+    dialog = asked()
+    check(
+        "a unit the layer has gained since is guessed, and named as new",
+        dialog.choice()[1] == ["Landslide"] and "Landslide" in dialog.provenance.text(),
+        f"{dialog.choice()[1]}: {dialog.provenance.text()}",
+    )
+
+    stopped = window.read_contacts(source_ndx, ["Lower"], progress=lambda *_: False)
+    check(
+        "a read that was stopped keeps nothing",
+        stopped.startswith("stopped")
+        and kept_exclusions(*where, store) == (set(), {"Lower", "Upper"}),
+        str(kept_exclusions(*where, store)),
+    )
 
 
 def main():
