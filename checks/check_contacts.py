@@ -494,12 +494,49 @@ def points_check(window):
         for answer, _s, _z, _xs, _zs in window.contact_marks(window.geoprofiles, ndx, ax):
             drawn.append(answer.verdict)
 
-    held = len(window.contact_points_held.get_xdata())
-    loose = len(window.contact_points_loose.get_xdata())
+    held, loose = window.contact_symbol_counts()
     check(
-        "a point on the map for every plane drawn in a panel, filled held and hollow loose",
+        "a strike-and-dip symbol on the map for every plane drawn in a panel",
         drawn and held == drawn.count("held") and loose == drawn.count("loose"),
-        f"{held} held + {loose} loose points, {len(drawn)} segments",
+        f"{held} held + {loose} loose symbols, {len(drawn)} segments",
+    )
+
+    # The symbol: the strike across the dip direction, the tick down it, the
+    # dip written beyond the tick.
+    (ndx, s, x, y), (dip_direction, dip, _) = (
+        window._contact_points[0], window._contact_attitudes[0]
+    )
+    xs = np.asarray(window.contact_points_held.get_xdata(), dtype=float)[:5]
+    ys = np.asarray(window.contact_points_held.get_ydata(), dtype=float)[:5]
+    strike = math.degrees(math.atan2(xs[1] - xs[0], ys[1] - ys[0])) % 180.0
+    tick = math.degrees(math.atan2(xs[4] - xs[3], ys[4] - ys[3])) % 360.0
+    label = window.dip_labels[0]
+    check(
+        "the strike runs square to the dip direction, the tick points down it, the dip beside",
+        abs(((strike - (dip_direction - 90.0)) % 180.0 + 90.0) % 180.0 - 90.0) < 0.5
+        and abs(((tick - dip_direction) + 180.0) % 360.0 - 180.0) < 0.5
+        and (xs[3], ys[3]) == (x, y)
+        and label.get_visible() and label.get_text() == f"{dip:.0f}",
+        f"strike {strike:.1f}, tick {tick:.1f} for {dip_direction:.1f}/{dip:.1f}; "
+        f"label {label.get_text()}",
+    )
+
+    # Sized on screen: zoomed in by two, the symbol is half as many metres.
+    axes = window.map_view.axes
+    before = math.hypot(xs[1] - xs[0], ys[1] - ys[0])
+    framing = (axes.get_xlim(), axes.get_ylim())
+    (x0, x1), (y0, y1) = framing
+    axes.set_xlim(x - (x1 - x0) / 4.0, x + (x1 - x0) / 4.0)
+    axes.set_ylim(y - (y1 - y0) / 4.0, y + (y1 - y0) / 4.0)
+    xs = np.asarray(window.contact_points_held.get_xdata(), dtype=float)[:2]
+    ys = np.asarray(window.contact_points_held.get_ydata(), dtype=float)[:2]
+    after = math.hypot(xs[1] - xs[0], ys[1] - ys[0])
+    axes.set_xlim(*framing[0])
+    axes.set_ylim(*framing[1])
+    check(
+        "a symbol keeps its size on screen as the map is zoomed",
+        abs(after / before - 0.5) < 0.02,
+        f"{before:.0f} m, then {after:.0f} m",
     )
 
     labels = [h.get_label() for h in window.map_view.legend_handles()]
@@ -513,7 +550,8 @@ def points_check(window):
     check(
         "a click on the legend entry is the menu's switch: points off, panels untouched",
         not window.map_contacts_action.isChecked() and switch.is_hidden(values)
-        and len(window.contact_points_held.get_xdata()) == 0
+        and window.contact_symbol_counts() == (0, 0)
+        and not any(label.get_visible() for label in window.dip_labels)
         and "contact plane, held" in [h.get_label() for h in window.map_view.legend_handles()]
         and any(len(window.contact_marks(window.geoprofiles, n, ax))
                 for n, ax in enumerate(window.bundle.view.axes)),
@@ -523,7 +561,7 @@ def points_check(window):
     check(
         "clicked again, the entry and the menu are both back on",
         window.map_contacts_action.isChecked()
-        and len(window.contact_points_held.get_xdata()) == held,
+        and window.contact_symbol_counts()[0] == held,
     )
 
     lighting_check(window)
@@ -569,7 +607,7 @@ def lighting_check(window):
     window._on_map_hover(x, y)
     check(
         "the cursor on a point on the map lights the segment in its panel",
-        window._lit == (ndx, round(s, 2)) and window._lit_segment in ax.lines,
+        window._lit == (round(x, 1), round(y, 1)) and window._lit_segment in ax.lines,
     )
 
     tip = window.describe_point(ndx, s)
@@ -582,6 +620,40 @@ def lighting_check(window):
     far_x, far_y = x + 5000.0, y + 5000.0
     window._on_map_hover(far_x, far_y)
     check("off the point, it goes out", window._lit is None)
+
+    # An exploded profile through the same crossing lights with the others.
+    window.explode(ndx)
+    exploded = window.exploded[-1]
+    eax = exploded.view.axes[0]
+
+    window._on_map_hover(x, y)
+    lit_there = [a for a in window._lit_segments if a.axes is eax]
+    check(
+        "the point on the map lights the segment in the exploded profile too",
+        len(lit_there) == 1 and window._lit_segment in ax.lines,
+        f"{len(window._lit_segments)} lit, {len(lit_there)} in the exploded profile",
+    )
+    window._map_hover_off()
+
+    emark = next(m for m in window.contact_marks(exploded.geoprofiles, 0, eax)
+                 if abs(m[1] - s) < 0.5)
+    _, _, _, exs, ezs = emark
+
+    class Over:
+        inaxes = eax
+        xdata, ydata = exs[0] + 0.75 * (exs[1] - exs[0]), ezs[0] + 0.75 * (ezs[1] - ezs[0])
+
+    exploded._on_hover(Over)
+    check(
+        "the cursor on the exploded profile's segment rings it on the map and marks the bundle's",
+        list(window.contact_ring.get_xdata()) == [x]
+        and any(a.axes is ax for a in window._lit_segments)
+        and any(a.axes is eax for a in window._lit_segments),
+        f"ring at {list(window.contact_ring.get_xdata())}",
+    )
+
+    exploded.close()
+    check("closing the exploded profile puts everything out", window._lit is None)
 
 
 def switches_check(window, session):
@@ -614,7 +686,7 @@ def switches_check(window, session):
             "left off in both, the next window puts the reading back with both off",
             back and not other.show_contacts_action.isChecked()
             and not other.map_contacts_action.isChecked()
-            and segments == 0 and len(other.contact_points_held.get_xdata()) == 0,
+            and segments == 0 and other.contact_symbol_counts() == (0, 0),
             f"reloaded {back}, {segments} segments",
         )
     finally:

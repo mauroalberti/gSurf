@@ -226,6 +226,12 @@ LIT_COLOUR = "#ff8c00"
 LIT_BLINKS = 3
 LIT_BLINK_MS = 110
 
+# The strike-and-dip symbol on the map, in pixels: half the strike line, the
+# tick, and how far out along the dip direction the dip is written.
+STRIKE_HALF_PX = 9.0
+DIP_TICK_PX = 6.0
+DIP_LABEL_PX = 15.0
+
 # How far beyond the start of its line a profile's number sits on the map, in
 # points: clear of the handle's 7-point marker, near enough to be its line's.
 PROFILE_NUMBER_OFFSET_PT = 13.0
@@ -1721,12 +1727,20 @@ class ExplodedProfile(QtWidgets.QWidget):
     in it that was expensive, and nothing a menu would bring back.
     """
 
-    def __init__(self, title, make_view, exaggeration, describe=None, parent=None):
+    def __init__(self, title, make_view, exaggeration, describe=None, light=None,
+                 unlight=None, parent=None):
         super().__init__(parent)
 
         # (axes, s, z) -> the body under the cursor, or None: the section
         # window's lookup, bound to the one profile this window shows.
         self.describe = describe
+
+        # (window, axes, s, z): the cursor moved over the panel, for the host
+        # to light the plane under it in every window; and () when it leaves,
+        # or when the panel is rebuilt and takes the highlight with it.
+        self.light = light
+        self.unlight = unlight
+        self.geoprofiles = None
 
         self.setWindowFlag(QtCore.Qt.WindowType.Window, True)
         self.setAttribute(QtCore.Qt.WidgetAttribute.WA_DeleteOnClose, True)
@@ -1760,6 +1774,9 @@ class ExplodedProfile(QtWidgets.QWidget):
 
         import matplotlib.pyplot as plt
 
+        if self.unlight is not None:
+            self.unlight()
+
         view = self.make_view(float(exaggeration))
         canvas = FigureCanvasQTAgg(view.figure)
         toolbar = NavigationToolbar2QT(canvas, self)
@@ -1775,7 +1792,7 @@ class ExplodedProfile(QtWidgets.QWidget):
         self.view, self.canvas, self.toolbar = view, canvas, toolbar
 
         canvas.mpl_connect("motion_notify_event", self._on_hover)
-        canvas.mpl_connect("figure_leave_event", lambda _event: hide_unit_tip())
+        canvas.mpl_connect("figure_leave_event", self._on_leave)
 
         self.layout_.addWidget(toolbar)
         self.layout_.addWidget(canvas, stretch=1)
@@ -1786,6 +1803,11 @@ class ExplodedProfile(QtWidgets.QWidget):
         self.show_at(self.exaggeration_box.value())
 
     def _on_hover(self, event):
+        if event.inaxes is not None and self.light is not None:
+            self.light(self, event.inaxes, event.xdata, event.ydata)
+        elif self.unlight is not None:
+            self.unlight()
+
         if self.describe is None or event.inaxes is None:
             hide_unit_tip()
             return
@@ -1794,8 +1816,17 @@ class ExplodedProfile(QtWidgets.QWidget):
             self.describe(event.inaxes, event.xdata, event.ydata), self.canvas
         )
 
+    def _on_leave(self, _event):
+        hide_unit_tip()
+
+        if self.unlight is not None:
+            self.unlight()
+
     def closeEvent(self, event):
         import matplotlib.pyplot as plt
+
+        if self.unlight is not None:
+            self.unlight()
 
         if self.view is not None:
             plt.close(self.view.figure)
@@ -2229,9 +2260,10 @@ class ProfilesWindow(QtWidgets.QMainWindow):
         self.map_contacts_action.setChecked(self.contacts_on_map)
         self.map_contacts_action.setEnabled(False)
         self.map_contacts_action.setToolTip(
-            "A point on the map where each profile crosses a contact that holds "
-            "a plane: filled where it holds, hollow where it is loose -- the "
-            "same crossings the section draws a segment at."
+            "A strike-and-dip symbol on the map where each profile crosses a "
+            "contact that holds a plane, with the dip beside it: black where it "
+            "holds, grey where it is loose -- the same crossings the section "
+            "draws a segment at."
         )
         self.map_contacts_action.toggled.connect(self._show_contacts_on_map)
         menu.addAction(self.map_contacts_action)
@@ -2531,19 +2563,22 @@ class ProfilesWindow(QtWidgets.QMainWindow):
 
         # Before the draw that follows a zoom or a pan, so the numbers are
         # already where they belong when that draw blits them.
-        axes.callbacks.connect("xlim_changed", self.place_profile_numbers)
-        axes.callbacks.connect("ylim_changed", self.place_profile_numbers)
+        axes.callbacks.connect("xlim_changed", self._on_map_limits)
+        axes.callbacks.connect("ylim_changed", self._on_map_limits)
 
         # Where the bundle crosses a contact that holds a plane: the section's
-        # segments, found on the map. Black as they are, white-edged to stand
-        # off the polygons; filled for held and hollow for loose, the map
-        # having no dashes to say it with.
+        # segments, found on the map, as strike-and-dip symbols with the dip
+        # written beside them. One path per verdict, broken by NaN, black for
+        # held and grey for loose -- a symbol this small has no room for dashes.
+        # The halo is what keeps a black tick legible on a dark unit.
         self.contact_points_held = self.map_view.add_animated(
-            axes.add_line(Line2D([], [], **contact_point_style(held=True)))
+            axes.add_line(Line2D([], [], **strike_dip_style(held=True)))
         )
         self.contact_points_loose = self.map_view.add_animated(
-            axes.add_line(Line2D([], [], **contact_point_style(held=False)))
+            axes.add_line(Line2D([], [], **strike_dip_style(held=False)))
         )
+        self.dip_labels = []          # pooled, as the profile numbers are
+        self._contact_attitudes = []  # (dip direction, dip, verdict) per point
 
         # The ring that lights a point up when its segment is pointed at in a
         # panel, or the point itself on the map. See `light_contact`.
@@ -2553,8 +2588,9 @@ class ProfilesWindow(QtWidgets.QMainWindow):
                                  markeredgewidth=2.6, zorder=10))
         )
         self._contact_points = []     # (profile index, s, x, y) of every drawn plane
-        self._lit = None              # (profile index, s) lit, or None
-        self._lit_segment = None      # its highlight on the panel, while there is one
+        self._lit = None              # (x, y) of the crossing lit, or None
+        self._lit_segments = []       # its highlights in the panels, while lit
+        self._lit_refreshers = []     # how to redraw the panels they are on
         self._blinks_left = 0
         self._blink = QtCore.QTimer(self)
         self._blink.setInterval(LIT_BLINK_MS)
@@ -2628,7 +2664,10 @@ class ProfilesWindow(QtWidgets.QMainWindow):
             switch = (ActionSwitch(self.map_contacts_action), ("contact planes",))
 
             for held, label in ((True, "contact plane, held"), (False, "contact plane, loose")):
-                handle = Line2D([], [], label=label, **contact_point_style(held=held))
+                handle = Line2D([], [], label=label, linestyle="None",
+                                marker=_strike_dip_marker(), markersize=11,
+                                markeredgewidth=1.6, color=strike_dip_colour(held),
+                                markerfacecolor="none")
                 handle._gsurf_switch = switch
                 handles.append(handle)
 
@@ -3386,8 +3425,15 @@ class ProfilesWindow(QtWidgets.QMainWindow):
             )
 
         window = ExplodedProfile(
-            title, make_view, self.exaggeration, describe=describe, parent=self
+            title, make_view, self.exaggeration, describe=describe,
+            light=self._on_exploded_hover,
+            unlight=lambda: self.clear_lit() if self._lit is not None else None,
+            parent=self,
         )
+
+        # What `light_at` asks it: the one line it was cut along, and whether
+        # that crosses a contact at a given point.
+        window.geoprofiles = geoprofiles
 
         self.exploded.append(window)
         window.destroyed.connect(
@@ -3921,25 +3967,7 @@ class ProfilesWindow(QtWidgets.QMainWindow):
     # -- a plane lit in both places at once -------------------------------
 
     def light_contact(self, ndx, s):
-        """
-        Light up the plane at `s` on profile `ndx`: its point on the map, its segment in the panel.
-
-        Lit in both at once whichever was pointed at, and blinked three times
-        on the way in: a ring appearing somewhere on a map the eye is not on is
-        easy to miss, and a blink is what pulls the eye across from the other
-        window. Then it stays lit until the cursor moves off.
-
-        The segment only on the bundle, and only while it is on show: the
-        profile index is the bundle's, and the single profile of a drag or an
-        exploded one is numbered differently.
-        """
-
-        key = (int(ndx), round(float(s), 2))
-
-        if key == self._lit:
-            return
-
-        self.clear_lit(redraw=False)
+        """Light the plane at `s` on profile `ndx` of the bundle, wherever else it is drawn too."""
 
         point = next(
             ((x, y) for n, at, x, y in self._contact_points
@@ -3947,75 +3975,150 @@ class ProfilesWindow(QtWidgets.QMainWindow):
             None,
         )
 
-        if point is None:
+        if point is not None:
+            self.light_at(*point)
+
+    def light_at(self, x, y):
+        """
+        Light up the plane crossed at `(x, y)`: its mark on the map, its segment in every panel.
+
+        Lit by where it is and not by which profile it was pointed at on,
+        because the same crossing is drawn in several places that number their
+        profiles differently: the bundle, and every exploded profile that runs
+        through it -- a snapshot, cut along one of the bundle's lines as it
+        was, and still showing it after the bundle has moved on. Each is asked
+        whether it crosses a contact here, and each that does lights it.
+
+        Blinked three times on the way in: a ring appearing somewhere on a map
+        the eye is not on is easy to miss, and a blink is what pulls the eye
+        across from the other window. Then it stays lit until the cursor moves off.
+        """
+
+        key = (round(float(x), 1), round(float(y), 1))
+
+        if key == self._lit:
             return
 
+        self.clear_lit(redraw=False)
         self._lit = key
-        self.contact_ring.set_data([point[0]], [point[1]])
+        self.contact_ring.set_data([x], [y])
 
-        if (
-            self.bundle is not None and self.stack.currentWidget() is self.bundle
-            and ndx < len(self.bundle.view.axes)
-        ):
-            ax = self.bundle.view.axes[ndx]
-            mark = next(
-                (m for m in self.contact_marks(self.geoprofiles, ndx, ax)
-                 if abs(m[1] - s) < 0.5),
+        def near(px, py):
+            return abs(px - x) < 0.5 and abs(py - y) < 0.5
+
+        def mark_at(geoprofiles, ndx, ax, at):
+            return next(
+                (m for m in self.contact_marks(geoprofiles, ndx, ax) if abs(m[1] - at) < 0.5),
                 None,
             )
 
-            if mark is not None:
-                _, _, _, xs, zs = mark
-                (self._lit_segment,) = ax.plot(
-                    xs, zs, color=LIT_COLOUR, linewidth=5.0, alpha=0.65,
-                    solid_capstyle="round", animated=True,
-                )
+        # The bundle, while it is on show: blitted, so the highlight is
+        # animated and drawn by `SectionCanvas.refresh`.
+        if self.bundle is not None and self.stack.currentWidget() is self.bundle:
+            for ndx, at, px, py in self._contact_points:
+                if near(px, py) and ndx < len(self.bundle.view.axes):
+                    ax = self.bundle.view.axes[ndx]
+                    mark = mark_at(self.geoprofiles, ndx, ax, at)
+
+                    if mark is not None:
+                        self._add_lit(ax, mark, self.bundle.refresh, animated=True)
+
+        # Every exploded profile: drawn the ordinary way, with its own toolbar.
+        for window in list(self.exploded):
+            if window.view is None or getattr(window, "geoprofiles", None) is None:
+                continue
+
+            ax = window.view.axes[0]
+            coords = window.geoprofiles.profilers.lines[0].coords
+
+            for at, px, py, answer in self.contacts.crossings(coords[0], coords[-1]):
+                if answer is not None and near(px, py):
+                    mark = mark_at(window.geoprofiles, 0, ax, at)
+
+                    if mark is not None:
+                        self._add_lit(ax, mark, window.canvas.draw_idle, animated=False)
 
         self._blinks_left = 2 * LIT_BLINKS
         self._blink.start()
         self._show_lit()
 
+    def _add_lit(self, ax, mark, refresh, animated):
+        _, _, _, xs, zs = mark
+        (artist,) = ax.plot(
+            xs, zs, color=LIT_COLOUR, linewidth=5.0, alpha=0.65,
+            solid_capstyle="round", animated=animated,
+        )
+        self._lit_segments.append(artist)
+
+        if refresh not in self._lit_refreshers:
+            self._lit_refreshers.append(refresh)
+
+    @property
+    def _lit_segment(self):
+        """The bundle's highlight, if it has one; the first, else."""
+
+        return self._lit_segments[0] if self._lit_segments else None
+
     def clear_lit(self, redraw=True):
-        """Nothing lit, in either place."""
+        """Nothing lit, anywhere."""
 
         self._blink.stop()
         self._lit = None
         self.contact_ring.set_data([], [])
 
-        if self._lit_segment is not None:
-            # Gone already if the panel has been redrawn since: the view's
+        for artist in self._lit_segments:
+            # Gone already if its panel has been redrawn since: the view's
             # `update` takes every artist off its axes.
-            if self._lit_segment.axes is not None:
-                self._lit_segment.remove()
+            if artist.axes is not None:
+                artist.remove()
 
-            self._lit_segment = None
+        self._lit_segments = []
 
         if redraw:
             self._show_lit()
 
+        self._lit_refreshers = []
+
     def _blink_tick(self):
         self._blinks_left -= 1
-        shown = self._blinks_left % 2 == 0
+        shown = self._blinks_left % 2 == 0 or self._blinks_left <= 0
 
         self.contact_ring.set_visible(shown)
 
-        if self._lit_segment is not None:
-            self._lit_segment.set_visible(shown)
+        for artist in self._lit_segments:
+            artist.set_visible(shown)
 
         if self._blinks_left <= 0:
             self._blink.stop()
-            self.contact_ring.set_visible(True)
-
-            if self._lit_segment is not None:
-                self._lit_segment.set_visible(True)
 
         self._show_lit()
 
     def _show_lit(self):
         self.map_view.blit()
 
-        if self.bundle is not None and self.stack.currentWidget() is self.bundle:
-            self.bundle.refresh()
+        for refresh in list(self._lit_refreshers):
+            # An exploded window closed while lit has taken its canvas with it.
+            try:
+                refresh()
+            except RuntimeError:
+                self._lit_refreshers.remove(refresh)
+
+    def _on_exploded_hover(self, window, ax, s, z):
+        """The cursor over an exploded profile: a segment under it lights its plane everywhere."""
+
+        mark = self.find_contact_mark(window.geoprofiles, 0, s, z, ax)
+
+        if mark is None:
+            if self._lit is not None:
+                self.clear_lit()
+            return
+
+        coords = window.geoprofiles.profilers.lines[0].coords
+
+        for at, x, y, _answer in self.contacts.crossings(coords[0], coords[-1]):
+            if abs(at - mark[1]) < 0.5:
+                self.light_at(x, y)
+                return
 
     def _on_map_hover(self, x, y):
         """
@@ -4438,8 +4541,8 @@ class ProfilesWindow(QtWidgets.QMainWindow):
         the other way round.
         """
 
-        held, loose = [], []
         self._contact_points = []
+        self._contact_attitudes = []
 
         if self.contacts is not None and geoprofiles is not None:
             for ndx, line in enumerate(geoprofiles.profilers.lines):
@@ -4450,19 +4553,85 @@ class ProfilesWindow(QtWidgets.QMainWindow):
                         continue
 
                     # Kept whether shown or not: a segment pointed at in a
-                    # panel lights its place on the map even with the points off.
+                    # panel lights its place on the map even with the symbols off.
                     self._contact_points.append((ndx, s, x, y))
+                    self._contact_attitudes.append(
+                        (answer.dip_direction, answer.dip, answer.verdict)
+                    )
 
-                    if self.contacts_on_map:
-                        (held if answer.verdict == "held" else loose).append((x, y))
+        self.draw_contact_symbols()
 
-        for artist, points in ((self.contact_points_held, held),
-                               (self.contact_points_loose, loose)):
-            if points:
-                xs, ys = zip(*points)
+    def _on_map_limits(self, *_):
+        """The map zoomed or panned: what is sized or placed by the screen, again."""
+
+        self.place_profile_numbers()
+        self.draw_contact_symbols()
+
+    def draw_contact_symbols(self):
+        """
+        A strike-and-dip symbol at every point, the dip beside it, sized in pixels.
+
+        In pixels and not metres, so that a symbol reads the same at every
+        zoom -- which means remade on every change of the map's limits. The
+        strike line through the crossing, the tick from its middle towards the
+        dip direction, and the dip in whole degrees past the end of the tick.
+        Grid north, as the planes were read and as the map is drawn: on a grid
+        map the symbol points where the plane dips.
+        """
+
+        # The limits can change while the base map is still being built.
+        if not hasattr(self, "dip_labels"):
+            return
+
+        held, loose, labels = [], [], []
+
+        if self.contacts is not None and self.contacts_on_map and self._contact_points:
+            axes = self.map_view.axes
+            width = max(axes.get_window_extent().width, 1.0)
+            metres = (axes.get_xlim()[1] - axes.get_xlim()[0]) / width
+
+            for (_n, _s, x, y), (dip_direction, dip, verdict) in zip(
+                self._contact_points, self._contact_attitudes
+            ):
+                path, label_at = strike_dip_path(x, y, dip_direction, metres)
+                (held if verdict == "held" else loose).extend(path)
+                labels.append((label_at, f"{dip:.0f}", verdict))
+
+        for artist, path in ((self.contact_points_held, held),
+                             (self.contact_points_loose, loose)):
+            if path:
+                xs, ys = zip(*path)
                 artist.set_data(xs, ys)
             else:
                 artist.set_data([], [])
+
+        axes = self.map_view.axes
+
+        while len(self.dip_labels) < len(labels):
+            self.dip_labels.append(self.map_view.add_animated(
+                axes.text(0.0, 0.0, "", fontsize=7, ha="center", va="center",
+                          zorder=8, clip_on=True,
+                          path_effects=[_white_halo(2.2)])
+            ))
+
+        for index, text in enumerate(self.dip_labels):
+            if index >= len(labels):
+                text.set_visible(False)
+                continue
+
+            (lx, ly), value, verdict = labels[index]
+            text.set_position((lx, ly))
+            text.set_text(value)
+            text.set_color(strike_dip_colour(verdict == "held"))
+            text.set_visible(True)
+
+    def contact_symbol_counts(self):
+        """How many symbols are on the map, held and loose."""
+
+        return tuple(
+            int(np.isnan(np.asarray(artist.get_xdata(), dtype=float)).sum() // 2)
+            for artist in (self.contact_points_held, self.contact_points_loose)
+        )
 
     def _draw_profile_numbers(self, lines):
         """
@@ -4747,6 +4916,64 @@ def number_anchor(start, end, view, inset=0.03):
         return None
 
     return (float(x0 + t_in * (x1 - x0)), float(y0 + t_in * (y1 - y0))), False
+
+
+def strike_dip_colour(held):
+    return "black" if held else "#7a7a7a"
+
+
+def _white_halo(width):
+    import matplotlib.patheffects as effects
+
+    return effects.withStroke(linewidth=width, foreground="white", alpha=0.85)
+
+
+def strike_dip_style(held):
+    """How the strike-and-dip symbols of one verdict are drawn on the map."""
+
+    return dict(
+        color=strike_dip_colour(held), linewidth=1.6 if held else 1.3,
+        solid_capstyle="butt", zorder=8, path_effects=[_white_halo(3.4)],
+    )
+
+
+def strike_dip_path(x, y, dip_direction, metres_per_px):
+    """
+    One strike-and-dip symbol at `(x, y)`, as path points ending in NaN, and where its label goes.
+
+    The strike line `STRIKE_HALF_PX` either side of the point, the tick
+    `DIP_TICK_PX` from it towards the dip direction, the label `DIP_LABEL_PX`
+    out along the same direction -- all in pixels, turned into metres by
+    `metres_per_px`, the map keeping an equal aspect.
+    """
+
+    dip_az = math.radians(dip_direction)
+    strike_az = dip_az - math.pi / 2.0
+
+    sx, sy = math.sin(strike_az), math.cos(strike_az)
+    dx, dy = math.sin(dip_az), math.cos(dip_az)
+
+    half = STRIKE_HALF_PX * metres_per_px
+    tick = DIP_TICK_PX * metres_per_px
+    out = DIP_LABEL_PX * metres_per_px
+    gap = (float("nan"), float("nan"))
+
+    return (
+        [(x - sx * half, y - sy * half), (x + sx * half, y + sy * half), gap,
+         (x, y), (x + dx * tick, y + dy * tick), gap],
+        (x + dx * out, y + dy * out),
+    )
+
+
+def _strike_dip_marker():
+    """The symbol as a marker, for the legend: strike across, tick down."""
+
+    from matplotlib.path import Path as MplPath
+
+    return MplPath(
+        [(-1.0, 0.0), (1.0, 0.0), (0.0, 0.0), (0.0, -0.6)],
+        [MplPath.MOVETO, MplPath.LINETO, MplPath.MOVETO, MplPath.LINETO],
+    )
 
 
 def contact_point_style(held):
