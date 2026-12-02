@@ -1,0 +1,306 @@
+"""
+Does the contact network find the contact that is there, and the plane it is on?
+
+A synthetic map built so that the answer is known: a hilly DEM, a plane cutting
+it, the unit above the plane and the unit below it polygonised off the grid --
+so the contact is the plane's outcrop trace by construction, staircase and all,
+the way a raster-derived map draws it. On top of that, a disc of an excluded
+unit lying across the contact, as a landslide would, and the edge of the map,
+which is boundary no unit shares.
+
+What is checked is what this module adds to `traces`: that only shared boundary
+between two kept units becomes a contact, that the excluded unit leaves a gap
+rather than contacts of its own, that the plane read off the contact is the
+plane it was built on, and that a point on the contact is answered and a point
+off it is not.
+
+    python check_contacts.py
+"""
+
+import math
+import os
+import sys
+import tempfile
+from pathlib import Path
+
+import numpy as np
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
+REPO = Path(os.environ.get("GSURF_REPO", Path(__file__).resolve().parent.parent))
+sys.path.insert(0, str(REPO))
+
+FAILURES = []
+
+CELL = 5.0
+SIDE = 1000                     # cells: a 5 km square
+X0, Y0 = 600000.0, 4420000.0    # top-left corner
+DIP_DIRECTION, DIP = 135.0, 25.0
+SLIDE = (X0 + 2500.0, Y0 - 2500.0, 400.0)   # the excluded disc: x, y, radius
+
+
+def check(label, condition, detail=""):
+    print(f"{'PASS' if condition else 'FAIL'}  {label}{'   ' + detail if detail else ''}")
+    if not condition:
+        FAILURES.append(label)
+
+
+def separation(a, b):
+    """Angle between two planes given as (dip direction, dip), in degrees."""
+
+    def normal(az, dip):
+        az, dip = math.radians(az), math.radians(dip)
+        return np.array([math.sin(az) * math.sin(dip), math.cos(az) * math.sin(dip), math.cos(dip)])
+
+    return math.degrees(math.acos(min(1.0, abs(float(normal(*a) @ normal(*b))))))
+
+
+def build(folder):
+    """The DEM on disk, and the map as a GeoDataFrame of units."""
+
+    import geopandas as gpd
+    import rasterio
+    import shapely
+    from rasterio.features import shapes
+    from rasterio.transform import from_origin
+
+    rows, cols = np.mgrid[0:SIDE, 0:SIDE].astype(float)
+    x = X0 + (cols + 0.5) * CELL
+    y = Y0 - (rows + 0.5) * CELL
+
+    # Hills a few kilometres across, and valleys a few hundred metres apart cut
+    # into them: it is the valleys that put the V's in the trace, and a trace
+    # without them is straight at every window and rightly refused.
+    terrain = (
+        800.0
+        + 250.0 * np.sin((x - X0) / 400.0) * np.cos((y - Y0) / 500.0)
+        + 160.0 * np.sin((x - X0) / 90.0 + (y - Y0) / 160.0)
+    )
+
+    # Height of the plane: falling along the dip direction from the centre.
+    az = math.radians(DIP_DIRECTION)
+    along = (x - X0 - 2500.0) * math.sin(az) + (y - Y0 + 2500.0) * math.cos(az)
+    plane = 800.0 - math.tan(math.radians(DIP)) * along
+
+    transform = from_origin(X0, Y0, CELL, CELL)
+    path = Path(folder) / "terrain.tif"
+
+    with rasterio.open(
+        path, "w", driver="GTiff", height=SIDE, width=SIDE, count=1,
+        dtype="float32", crs="EPSG:25833", transform=transform, nodata=-9999.0,
+    ) as dst:
+        dst.write(terrain.astype(np.float32), 1)
+
+    code = np.where(terrain >= plane, 1, 2).astype(np.int32)
+    sx, sy, radius = SLIDE
+    code[np.hypot(x - sx, y - sy) <= radius] = 3
+
+    names = {1: "Upper", 2: "Lower", 3: "Landslide"}
+    units, geoms = [], []
+
+    for geometry, value in shapes(code, transform=transform):
+        units.append(names[int(value)])
+        geoms.append(shapely.geometry.shape(geometry))
+
+    frame = gpd.GeoDataFrame({"unit": units}, geometry=geoms, crs="EPSG:25833")
+
+    return path, frame
+
+
+def section_check(folder, dem_path, frame, held):
+    """
+    The same map opened in the sections tool, read, and crossed down the dip.
+
+    A profile run along the dip direction meets the plane at its true dip, so
+    the segment drawn there has to fall forward at tan(25 deg) in the panel's
+    own metres -- which checks the apparent dip, the side it falls to, and that
+    the exaggeration was taken off the length and not put into the slope.
+    """
+
+    from PyQt6 import QtWidgets
+
+    from gsurf.session import Session
+    from gsurf.tools import profiles as tool
+
+    app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+
+    units_path = Path(folder) / "units.gpkg"
+    frame.to_file(units_path, layer="units", driver="GPKG")
+
+    session = Session.open(
+        dem_path=str(dem_path),
+        vectors=[dict(path=str(units_path), role="polygons", layer="units",
+                      category_field="unit")],
+    )
+    window = tool.ProfilesWindow(session, num_profiles=3, offset=200.0)
+
+    try:
+        source_ndx = next(
+            ndx for ndx, src in enumerate(session.overlay.sources) if src.role == "polygons"
+        )
+
+        dialog = tool.ContactsDialog([(source_ndx, session.overlay.sources[source_ndx])])
+        _, guessed = dialog.choice()
+        check(
+            "the dialog ticks the landslide, and only it",
+            guessed == ["Landslide"],
+            str(guessed),
+        )
+
+        said = window.read_contacts(source_ndx, guessed)
+        check(
+            "reading the contacts says what held",
+            window.contacts is not None and "held" in said,
+            said.splitlines()[0],
+        )
+
+        az = math.radians(DIP_DIRECTION)
+        dx, dy = 600.0 * math.sin(az), 600.0 * math.cos(az)
+        window.trace = [(held["x"] - dx, held["y"] - dy), (held["x"] + dx, held["y"] + dy)]
+        window.exaggeration = 3.0
+        window._drop_panels()
+        window.update_bundle()
+
+        middle = window.bundle.view.axes[1]
+        segments = [
+            line for line in middle.lines
+            if line.get_color() == "black" and len(line.get_xdata()) == 2
+        ]
+        slopes = [
+            (line.get_ydata()[1] - line.get_ydata()[0])
+            / (line.get_xdata()[1] - line.get_xdata()[0])
+            for line in segments
+        ]
+        wanted = -math.tan(math.radians(DIP))
+        near = [slope for slope in slopes if abs(slope - wanted) < 0.06]
+        check(
+            "down the dip, the segment falls forward at the true dip",
+            bool(near),
+            f"slopes {', '.join(f'{v:+.3f}' for v in slopes)} against {wanted:+.3f}",
+        )
+
+        entries = window._section_legend_entries(window.geoprofiles)
+        check(
+            "the legend names the contact planes",
+            any(kind == "tick" and label.startswith("planes (") for kind, label, *_ in entries),
+        )
+
+        window.show_contacts_action.setChecked(False)
+        gone = not any(
+            line.get_color() == "black" and len(line.get_xdata()) == 2
+            for ax in window.bundle.view.axes for line in ax.lines
+        )
+        check("switched off, they leave the panels", gone)
+
+    finally:
+        window.close()
+        window.deleteLater()
+        app.processEvents()
+
+
+def main():
+    import shapely
+
+    from gsurf.contacts import ContactNetwork
+    from gsurf.dem import Dem
+
+    with tempfile.TemporaryDirectory() as folder:
+        path, frame = build(folder)
+        dem = Dem(path)
+
+        try:
+            network = ContactNetwork.build(frame, "unit", dem, exclude=["Landslide"])
+        finally:
+            dem.close()
+
+        contacts = network.contacts
+        print(f"{len(contacts)} contacts, "
+              f"{sum(c.length for c in contacts) / 1000.0:.1f} km, {network.seconds:.1f} s")
+
+        check(
+            "there are contacts, and every one is between Upper and Lower",
+            contacts and all(c.units == ("Lower", "Upper") for c in contacts),
+            str(sorted({c.units for c in contacts})),
+        )
+
+        sx, sy, radius = SLIDE
+        disc = shapely.Point(sx, sy).buffer(radius - 2.0 * CELL)
+        check(
+            "the excluded unit leaves a gap, not contacts of its own",
+            not any(c.path.intersects(disc) for c in contacts),
+        )
+
+        frame_edge = shapely.box(X0, Y0 - SIDE * CELL, X0 + SIDE * CELL, Y0).exterior
+        on_edge = sum(c.path.intersection(frame_edge.buffer(1.0)).length for c in contacts)
+        check(
+            "nothing along the edge of the map is a contact",
+            on_edge < 0.01 * sum(c.length for c in contacts),
+            f"{on_edge:.0f} m within a metre of the edge",
+        )
+
+        planes = network.held_planes()
+        misses = [
+            separation((DIP_DIRECTION, DIP), (p["dip_direction"], p["dip"]))
+            for p in planes
+        ]
+        median = float(np.median(misses)) if misses else float("inf")
+        check(
+            "the planes held are the plane the contact was built on",
+            planes and median < 3.0,
+            f"{len(planes)} held, median {median:.1f} deg off {DIP_DIRECTION:.0f}/{DIP:.0f}",
+        )
+
+        # A point on a stretch that held, and one in the middle of a unit.
+        held = planes[0] if planes else None
+        answer = network.at(held["x"], held["y"]) if held else None
+        check(
+            "a point on a held stretch is answered with its plane",
+            answer is not None and answer.verdict == "held"
+            and separation((DIP_DIRECTION, DIP), (answer.dip_direction, answer.dip)) < 5.0,
+            "" if answer is None else
+            f"{answer.verdict} {answer.dip_direction:.0f}/{answer.dip:.0f} at s={answer.s:.0f}",
+        )
+
+        # A section through that point, along the dip: it crosses the contact
+        # there, and says so at the right distance along itself.
+        if held:
+            az = math.radians(DIP_DIRECTION)
+            dx, dy = 300.0 * math.sin(az), 300.0 * math.cos(az)
+            start = (held["x"] - dx, held["y"] - dy)
+            end = (held["x"] + dx, held["y"] + dy)
+            met = network.crossings(start, end)
+            here = [c for c in met if abs(c[0] - 300.0) < 2.0 * CELL]
+        else:
+            met, here = [], []
+
+        check(
+            "a section through it crosses the contact there, and is answered",
+            here and here[0][3] is not None and here[0][3].verdict == "held",
+            f"{len(met)} crossing(s): "
+            + ", ".join(f"s={c[0]:.0f} {c[3].verdict if c[3] else '-'}" for c in met),
+        )
+
+        far = max(
+            ((x, y) for x in np.linspace(X0 + 200, X0 + 4800, 24)
+             for y in np.linspace(Y0 - 4800, Y0 - 200, 24)),
+            key=lambda p: min(c.path.distance(shapely.Point(p)) for c in contacts),
+        )
+        check(
+            "a point away from every contact is not answered",
+            network.at(*far) is None,
+        )
+
+        section_check(folder, path, frame, held)
+
+    print()
+
+    if FAILURES:
+        print(f"FAILED: {', '.join(FAILURES)}")
+        return 1
+
+    print("all checks passed")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

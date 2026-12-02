@@ -30,6 +30,7 @@ CHECKS = (
     ("check_session.py", "the session, and a map with no DEM under it"),
     ("check_folds.py", "fold axes against an axis that is known"),
     ("check_traces.py", "attitudes along a trace, against a plane that is known"),
+    ("check_contacts.py", "contacts off a polygon map, and the plane a known one is on"),
     ("check_bare_traces.py", "a line layer with no attitude columns, and the fit that gives it some"),
     ("check_attitude_export.py", "a computed attitude leaving the tool, and landing where it was read"),
     ("check_curation.py", "the gstruct boundary, and which way a normal points across it"),

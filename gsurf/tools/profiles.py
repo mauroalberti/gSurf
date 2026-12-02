@@ -60,6 +60,8 @@ ground this session is not open on. The format and both readers are in
 from __future__ import annotations
 
 import json
+import math
+import re
 from contextlib import contextmanager
 from pathlib import Path
 from time import perf_counter
@@ -201,6 +203,22 @@ SECTION_Z_FILL = 0.6
 # with and what a MultiPolygon is made of.
 BACKDROP_ROLES = ("polygons", "lines")
 
+# The units whose outline is not a surface, ticked to be left out when the
+# contacts are read -- a guess at what a landslide, a scree or an alluvial plain
+# is called, in the two languages the sheets here are written in. Only ticked:
+# the list is shown, and a unit wrongly caught is one click to give back.
+SURFICIAL_UNITS = re.compile(
+    r"frana|detrit|alluvi|quaternar|olocen|colluv|eluvi|terrazz|lacustr|"
+    r"palustr|\btill\b|travertin|morena|glacia|conoid|non rilevabil|antropic|"
+    r"riport|spiaggi|landslide|debris|scree|alluvial|beach|quaternary|holocene|fan\b",
+    re.IGNORECASE,
+)
+
+# A contact plane is drawn as a segment through the crossing, this fraction of
+# the section long -- the yellow attitudes' own size (`_dock_style`), so that a
+# plane read off a contact and one measured on a trace read at the same scale.
+CONTACT_SEGMENT_SHARE = 1.0 / 20.0
+
 
 class SectionCanvas(QtWidgets.QWidget):
     """
@@ -221,12 +239,18 @@ class SectionCanvas(QtWidgets.QWidget):
     garbage collector.
     """
 
-    def __init__(self, view, panel_px=PANEL_MIN_PX, parent=None):
+    def __init__(self, view, panel_px=PANEL_MIN_PX, decorate=None, parent=None):
         super().__init__(parent)
 
         self.view = view
         self.canvas = FigureCanvasQTAgg(view.figure)
         self.background = None
+
+        # `(view, geoprofiles)`: what the host draws on the panels after the
+        # view has drawn its own, every frame. Drawn before the artists are
+        # marked, so they are blitted with the rest and cleared with them by
+        # the view's next `update`.
+        self.decorate = decorate
 
         # `ProfilesView` draws its first frame while building, so there are
         # artists to keep out of the draw before anything has been redrawn.
@@ -273,6 +297,10 @@ class SectionCanvas(QtWidgets.QWidget):
         """The new data onto panels that have not moved."""
 
         self.view.update(geoprofiles)
+
+        if self.decorate is not None:
+            self.decorate(self.view, geoprofiles)
+
         self._mark_animated()
 
         if self.background is None:
@@ -1775,6 +1803,13 @@ class ProfilesWindow(QtWidgets.QMainWindow):
         self.exaggeration = EXAGGERATION_DEFAULT
         self.exploded = []            # the profiles taken out, while open
 
+        # The contacts read off a polygon layer, once asked for: the planes
+        # they hold are looked up at every crossing and drawn on the panels.
+        # None until `read_contacts`; built once per layer, never per frame.
+        self.contacts = None
+        self.contacts_source = None   # (source index, units left out)
+        self.contacts_shown = True
+
         # On, because a section whose colours are not explained anywhere is
         # what the legend was added for; off is for the run where the section
         # window is a figure being got ready rather than something being read.
@@ -2108,6 +2143,33 @@ class ProfilesWindow(QtWidgets.QMainWindow):
         )
         self.open_section_action.triggered.connect(self._ask_to_open_section)
         menu.addAction(self.open_section_action)
+
+        menu.addSeparator()
+
+        # In the section's menu because what it adds is drawn on the section;
+        # the reading itself is of the whole map, once, and then looked up.
+        self.read_contacts_action = QtGui.QAction("Read &contacts off the polygons...", self)
+        self.read_contacts_action.setToolTip(
+            "Find where two units of a polygon layer meet, read the plane each "
+            "stretch of contact holds on the DEM, and draw it where a profile "
+            "crosses it. Read once for the whole layer, which takes seconds."
+        )
+        self.read_contacts_action.triggered.connect(self._ask_to_read_contacts)
+        self.read_contacts_action.setEnabled(
+            any(source.role == "polygons" for source in self.session.overlay.sources)
+        )
+        menu.addAction(self.read_contacts_action)
+
+        self.show_contacts_action = QtGui.QAction("Show contact &planes", self)
+        self.show_contacts_action.setCheckable(True)
+        self.show_contacts_action.setChecked(self.contacts_shown)
+        self.show_contacts_action.setEnabled(False)
+        self.show_contacts_action.setToolTip(
+            "The planes read off the contacts, drawn where the profiles cross "
+            "them: solid where the stretch holds a plane, dashed where it is loose."
+        )
+        self.show_contacts_action.toggled.connect(self._show_contacts)
+        menu.addAction(self.show_contacts_action)
 
     # -- the section as a file ---------------------------------------------
 
@@ -2880,7 +2942,7 @@ class ProfilesWindow(QtWidgets.QMainWindow):
     ):
         from geogst.plots.profiles import ProfilesView
 
-        return ProfilesView(
+        view = ProfilesView(
             geoprofiles,
             axis_params=self._axis_params(s_max, exaggeration, z_window),
             first_profile_ndx=first_profile_ndx,
@@ -2890,6 +2952,12 @@ class ProfilesWindow(QtWidgets.QMainWindow):
             polygon_intersections=self._polygon_colors(),
             polygon_intersections_legend=False,
         )
+
+        # The view draws its first frame while building, and an exploded
+        # profile is never redrawn after that: its contact planes go on here.
+        self.draw_contacts(view, geoprofiles)
+
+        return view
 
     def _canvas_for(self, geoprofiles, s_max, z_window=None):
         """A section canvas, its panels as tall as the exaggeration asks."""
@@ -2913,7 +2981,9 @@ class ProfilesWindow(QtWidgets.QMainWindow):
         )
 
         canvas = SectionCanvas(
-            self._view_for(geoprofiles, s_max, z_window=z_window), panel_px=panel_px
+            self._view_for(geoprofiles, s_max, z_window=z_window),
+            panel_px=panel_px,
+            decorate=self.draw_contacts,
         )
         canvas.canvas.mpl_connect("button_press_event", self._on_section_pressed)
         canvas.canvas.mpl_connect(
@@ -3191,6 +3261,207 @@ class ProfilesWindow(QtWidgets.QMainWindow):
 
         window.show()
 
+    # -- the planes the contacts hold ---------------------------------------
+
+    def _ask_to_read_contacts(self):
+        """The menu entry: which layer, which units are not bodies, then read."""
+
+        sources = [
+            (ndx, source) for ndx, source in enumerate(self.session.overlay.sources)
+            if source.role == "polygons"
+        ]
+
+        if not sources:
+            return
+
+        previous = self.contacts_source
+        dialog = ContactsDialog(sources, previous=previous, parent=self)
+
+        if dialog.exec() != QtWidgets.QDialog.DialogCode.Accepted:
+            return
+
+        source_ndx, excluded = dialog.choice()
+        source = self.session.overlay.sources[source_ndx]
+
+        progress = QtWidgets.QProgressDialog(
+            "Reading the plane each contact holds...", "Stop", 0, 100, self
+        )
+        progress.setWindowTitle("Contacts")
+        progress.setWindowModality(QtCore.Qt.WindowModality.ApplicationModal)
+        progress.setMinimumDuration(0)
+        progress.setValue(0)
+
+        def tick(done, total):
+            if total and done % max(1, total // 200) == 0:
+                progress.setMaximum(total)
+                progress.setValue(done)
+                QtWidgets.QApplication.processEvents()
+
+            return not progress.wasCanceled()
+
+        # A slot: under PyQt6 an exception leaving it is an abort, not a message.
+        try:
+            message = self.read_contacts(source_ndx, excluded, progress=tick)
+        except Exception as error:      # noqa: BLE001 -- a slot; see above
+            message = f"the contacts could not be read: {error}"
+        finally:
+            progress.close()
+
+        title = source.layer or source.path.stem
+        QtWidgets.QMessageBox.information(self, f"Contacts of {title}", message)
+
+    def read_contacts(self, source_ndx, excluded=(), progress=None):
+        """
+        Read the contacts of one polygon layer and draw their planes. Says what came of it.
+
+        Split from the dialog so that a check can call it. A run that was
+        stopped is thrown away whole, for the reason `apply_fit` gives: what
+        was read by then is the head of the layer, not a sample of it, and a
+        section drawn off it would show planes on some contacts and silence on
+        others for no reason a reader could see.
+        """
+
+        from gsurf.contacts import ContactNetwork
+
+        source = self.session.overlay.sources[source_ndx]
+        frame = source.frame
+
+        if "_gsurf_category" not in frame.columns:
+            return (
+                "this layer is not categorised, so it is one unit and has no "
+                "contacts: open it with the column that names its units"
+            )
+
+        stopped = []
+
+        def relay(done, total):
+            if progress is None or progress(done, total) is not False:
+                return True
+
+            stopped.append(True)
+            return False
+
+        network = ContactNetwork.build(
+            frame, "_gsurf_category", self.session.dem,
+            exclude=sorted(excluded), progress=relay,
+        )
+
+        if stopped:
+            return "stopped: nothing was kept, and the section is as it was"
+
+        self.contacts = network
+        self.contacts_source = (source_ndx, tuple(sorted(excluded)))
+        self.show_contacts_action.setEnabled(True)
+        self.show_contacts_action.setChecked(True)
+        self._redraw_contacts()
+
+        return (
+            f"{network.describe()}.\n\n"
+            f"{len(excluded)} unit(s) left out as not being bodies. A plane is "
+            f"drawn solid where the stretch of contact holds one, dashed where "
+            f"it is loose, and not at all where the contact runs too straight "
+            f"over the ground to fix one."
+        )
+
+    def _show_contacts(self, shown):
+        self.contacts_shown = bool(shown)
+        self._redraw_contacts()
+
+    def _redraw_contacts(self):
+        """The panel on show redrawn, and the exploded profiles rebuilt."""
+
+        current = self.stack.currentWidget()
+
+        if current is self.bundle and self.geoprofiles is not None:
+            current.redraw(self.geoprofiles)
+            self._refresh_section_legend(self.geoprofiles)
+        elif current is self.single and self._single_geoprofiles is not None:
+            current.redraw(self._single_geoprofiles)
+            self._refresh_section_legend(self._single_geoprofiles)
+
+        for window in list(self.exploded):
+            window.restyle()
+
+    def contact_crossings(self, geoprofiles):
+        """
+        Per profile, where it crosses a contact: `[[(s, answer), ...], ...]`.
+
+        Every crossing, answered or not -- the drawing keeps the answered
+        ones, and the legend says how many of how many.
+        """
+
+        if self.contacts is None or geoprofiles is None:
+            return []
+
+        out = []
+
+        for line in geoprofiles.profilers.lines:
+            coords = line.coords
+            out.append([
+                (s, answer)
+                for s, _x, _y, answer in self.contacts.crossings(coords[0], coords[-1])
+            ])
+
+        return out
+
+    def draw_contacts(self, view, geoprofiles):
+        """
+        The contact planes onto the panels of `view`, as the view's own data.
+
+        A segment through each crossing that holds, at the apparent dip the
+        plane has in that profile -- the section's own azimuth, taken off its
+        two ends, in the same grid north the plane was read in. Solid where the
+        contact holds, dashed where it is loose. Black on a white halo, because
+        it lies over units of every colour and has to read on all of them.
+        """
+
+        if self.contacts is None or not self.contacts_shown:
+            return
+
+        import matplotlib.patheffects as effects
+
+        halo = [effects.withStroke(linewidth=3.2, foreground="white", alpha=0.85)]
+
+        for ndx, (ax, crossings) in enumerate(
+            zip(view.axes, self.contact_crossings(geoprofiles))
+        ):
+            geoprofile = geoprofiles[ndx]
+            topography = geoprofile.topo_profile
+
+            if topography is None:
+                continue
+
+            coords = geoprofiles.profilers.lines[ndx].coords
+            azimuth = section_azimuth(coords[0], coords[-1])
+            aspect = ax.get_aspect()
+            exaggeration = float(aspect) if isinstance(aspect, (int, float)) else 1.0
+            reach = geoprofile.length_2d() * CONTACT_SEGMENT_SHARE / 2.0
+
+            for s, answer in crossings:
+                if answer is None or answer.verdict == "line":
+                    continue
+
+                z = float(topography.z_linear_interpol(s))
+                xs, zs = contact_segment(
+                    s, z, answer.dip_direction, answer.dip, azimuth, reach, exaggeration
+                )
+
+                ax.plot(
+                    xs, zs,
+                    color="black",
+                    linewidth=1.6,
+                    linestyle="-" if answer.verdict == "held" else "--",
+                    path_effects=halo,
+                    solid_capstyle="round",
+                )
+                # Edged rather than haloed: a halo on the dot is a white disc
+                # laid over the middle of its own segment, which then reads as
+                # dashed whether it is or not.
+                ax.plot(
+                    [s], [z], marker="o", markersize=4.0, color="black",
+                    markeredgecolor="white", markeredgewidth=0.8, linestyle="None",
+                )
+
     # -- what the panels are showing, said beside them --------------------
 
     def _refresh_section_legend(self, geoprofiles):
@@ -3310,6 +3581,32 @@ class ProfilesWindow(QtWidgets.QMainWindow):
                 entries.append(
                     ("note", f"+{len(met) - SECTION_LEGEND_NOTES} more", None)
                 )
+
+        if self.contacts is not None and self.contacts_shown:
+            met = [
+                answer for profile in self.contact_crossings(geoprofiles)
+                for _s, answer in profile
+            ]
+            drawn = [a for a in met if a is not None and a.verdict != "line"]
+
+            if met:
+                source_ndx, _ = self.contacts_source
+                source = self.session.overlay.sources[source_ndx]
+
+                entries.append(
+                    ("heading", f"contacts of {source.layer or source.path.stem}", None)
+                )
+                entries.append(
+                    ("tick", f"planes ({len(drawn)} of {len(met)} crossed)",
+                     _as_color((0.0, 0.0, 0.0, 1.0)))
+                )
+
+                held = sum(1 for a in drawn if a.verdict == "held")
+
+                if held != len(drawn):
+                    entries.append(
+                        ("note", f"{held} held, {len(drawn) - held} loose (dashed)", None)
+                    )
 
         crossings = _attitude_crossings(geoprofiles)
 
@@ -3659,6 +3956,136 @@ def _dock_style():
         markersize=6,
         segment_scale_factor=20.0,
     )
+
+
+def section_azimuth(start, end):
+    """The grid azimuth a profile runs at, from its first point to its last."""
+
+    return float(np.degrees(np.arctan2(end[0] - start[0], end[1] - start[1])) % 360.0)
+
+
+def contact_segment(s, z, dip_direction, dip, azimuth, reach, exaggeration=1.0):
+    """
+    A plane's trace on a section, as `([s0, s1], [z0, z1])` through `(s, z)`.
+
+    At the apparent dip, `tan(a) = tan(dip) * |cos(dip_direction - azimuth)|`,
+    falling the way the dip direction leans along the section. `reach` is
+    half the segment's length as it will *appear*: under an exaggeration the
+    slope steepens and so would the length, so the run along the section is
+    shortened to keep the segment the same size whatever it dips at.
+    """
+
+    lean = math.cos(math.radians(dip_direction - azimuth))
+    apparent = math.atan(math.tan(math.radians(min(dip, 89.999))) * abs(lean))
+
+    shown = exaggeration * math.tan(apparent)
+    run = reach / math.sqrt(1.0 + shown * shown)
+    drop = run * math.tan(apparent)
+
+    # Falling with s when the dip direction leans forward along the section.
+    sign = -1.0 if lean >= 0.0 else 1.0
+
+    return [s - run, s + run], [z - sign * drop, z + sign * drop]
+
+
+class ContactsDialog(QtWidgets.QDialog):
+    """
+    Which polygon layer to read, and which of its units have no contacts.
+
+    The units that are not bodies -- a landslide, a scree, an alluvial plain --
+    follow the topography by construction, and a plane read off their outline
+    would be the hillside read back. They are ticked here by a guess at their
+    names (`SURFICIAL_UNITS`) and the guess is shown, not applied: the list is
+    every unit of the layer, and the person who knows the map unticks or ticks.
+    """
+
+    def __init__(self, sources, previous=None, parent=None):
+        super().__init__(parent)
+
+        self.setWindowTitle("Read contacts off the polygons")
+        self.sources = sources
+        self.previous = previous
+
+        self.layer_box = QtWidgets.QComboBox()
+
+        for ndx, source in sources:
+            self.layer_box.addItem(source.layer or source.path.stem, ndx)
+
+        self.units = QtWidgets.QListWidget()
+        self.units.setMinimumHeight(280)
+
+        explanation = QtWidgets.QLabel(
+            "Ticked units are left out: their outline follows the topography "
+            "and holds no plane of its own, so they have no contacts. What lies "
+            "under them stays unmapped rather than invented."
+        )
+        explanation.setWordWrap(True)
+
+        buttons = QtWidgets.QDialogButtonBox(
+            QtWidgets.QDialogButtonBox.StandardButton.Ok
+            | QtWidgets.QDialogButtonBox.StandardButton.Cancel
+        )
+        buttons.button(QtWidgets.QDialogButtonBox.StandardButton.Ok).setText("Read")
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+
+        layout = QtWidgets.QVBoxLayout(self)
+
+        if len(sources) > 1:
+            layout.addWidget(QtWidgets.QLabel("polygon layer"))
+            layout.addWidget(self.layer_box)
+
+        layout.addWidget(explanation)
+        layout.addWidget(self.units, stretch=1)
+        layout.addWidget(buttons)
+
+        self.layer_box.currentIndexChanged.connect(self._fill)
+
+        if previous is not None:
+            at = self.layer_box.findData(previous[0])
+            if at >= 0:
+                self.layer_box.setCurrentIndex(at)
+
+        self._fill()
+
+    def _fill(self, *_):
+        source_ndx = self.layer_box.currentData()
+        source = dict(self.sources)[source_ndx]
+
+        remembered = None
+        if self.previous is not None and self.previous[0] == source_ndx:
+            remembered = set(self.previous[1])
+
+        self.units.clear()
+
+        if "_gsurf_category" in source.frame.columns:
+            names = sorted({str(v) for v in source.frame["_gsurf_category"].dropna()})
+        else:
+            names = []
+
+        for name in names:
+            item = QtWidgets.QListWidgetItem(name)
+            item.setFlags(item.flags() | QtCore.Qt.ItemFlag.ItemIsUserCheckable)
+
+            ticked = (
+                name in remembered if remembered is not None
+                else bool(SURFICIAL_UNITS.search(name))
+            )
+            item.setCheckState(
+                QtCore.Qt.CheckState.Checked if ticked else QtCore.Qt.CheckState.Unchecked
+            )
+            self.units.addItem(item)
+
+    def choice(self):
+        """`(source index, the names of the units left out)`."""
+
+        excluded = [
+            self.units.item(row).text()
+            for row in range(self.units.count())
+            if self.units.item(row).checkState() == QtCore.Qt.CheckState.Checked
+        ]
+
+        return self.layer_box.currentData(), excluded
 
 
 def read_traces(session, spec, parent=None):
