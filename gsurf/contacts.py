@@ -257,6 +257,7 @@ class ContactAttitude:
     wobble: float               # degrees the plane may tilt and stay in the scatter
     run: tuple                  # (s0, s1) the verdict holds over
     window: float = 0.0         # the window length it was read at
+    lever: float = 0.0          # metres the window stands off straight: what the gate judged
 
 
 def unit_polygons(frame, column, exclude=()):
@@ -570,6 +571,7 @@ class ContactNetwork:
             wobble=window.wobble,
             run=run,
             window=length,
+            lever=window.spread,
         )
 
     def describe(self):

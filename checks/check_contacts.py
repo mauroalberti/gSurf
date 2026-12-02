@@ -179,6 +179,33 @@ def section_check(folder, dem_path, frame, held):
             f"slopes {', '.join(f'{v:+.3f}' for v in slopes)} against {wanted:+.3f}",
         )
 
+        # The cursor on the segment, three quarters of the way along it: off
+        # the dot and off the ground, so only the segment can be answering.
+        marks = window.contact_marks(window.geoprofiles, 1, middle)
+        down = [m for m in marks if abs(
+            (m[4][1] - m[4][0]) / (m[3][1] - m[3][0]) - wanted) < 0.06]
+        tip = None
+        if down:
+            _, _, _, xs, zs = down[0]
+            tip = window.describe_contact(
+                window.geoprofiles, 1,
+                xs[0] + 0.75 * (xs[1] - xs[0]), zs[0] + 0.75 * (zs[1] - zs[0]), middle,
+            )
+        check(
+            "the cursor on a segment names the contact and its plane",
+            tip is not None and "Lower | Upper" in tip and "towards the end" in tip
+            and abs(float(tip.split("plane ")[1].split("/")[0]) - DIP_DIRECTION) < 5.0,
+            (tip or "nothing").replace("\n", " / "),
+        )
+
+        if down:
+            _, at, ground, _, _ = down[0]
+            top = middle.get_ylim()[1]
+            check(
+                "the cursor in the air above it is not answered",
+                window.describe_contact(window.geoprofiles, 1, at, top, middle) is None,
+            )
+
         entries = window._section_legend_entries(window.geoprofiles)
         check(
             "the legend names the contact planes",

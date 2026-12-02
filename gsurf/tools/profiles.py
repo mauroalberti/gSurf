@@ -3149,7 +3149,9 @@ class ProfilesWindow(QtWidgets.QMainWindow):
             hide_unit_tip()
             return
 
-        text = self.describe_unit(
+        text = self.describe_contact(
+            geoprofiles, ndx, event.xdata, event.ydata, event.inaxes
+        ) or self.describe_unit(
             geoprofiles[ndx], event.xdata, event.ydata, event.inaxes, which
         )
         show_unit_tip(text, canvas.canvas)
@@ -3245,7 +3247,7 @@ class ProfilesWindow(QtWidgets.QMainWindow):
         )
 
         def describe(ax, s, z):
-            return self.describe_unit(
+            return self.describe_contact(geoprofiles, 0, s, z, ax) or self.describe_unit(
                 geoprofiles[0], s, z, ax, f"profile {ndx + 1} of {count}"
             )
 
@@ -3404,15 +3406,56 @@ class ProfilesWindow(QtWidgets.QMainWindow):
 
         return out
 
+    def contact_marks(self, geoprofiles, ndx, ax):
+        """
+        The contact planes of profile `ndx` as drawn on `ax`: `[(answer, s, z, xs, zs)]`.
+
+        One place for the geometry, which two things need and must agree on:
+        the drawing, and the hover that says what a segment is. A segment the
+        tooltip measured differently from the one on screen would answer for
+        empty air beside it.
+
+        Only the crossings that are drawn -- held or loose. The segment runs at
+        the apparent dip the plane has in this profile, off the profile's own
+        two ends, in the grid north the plane was read in.
+        """
+
+        if self.contacts is None or not self.contacts_shown:
+            return []
+
+        geoprofile = geoprofiles[ndx]
+        topography = geoprofile.topo_profile
+
+        if topography is None:
+            return []
+
+        coords = geoprofiles.profilers.lines[ndx].coords
+        azimuth = section_azimuth(coords[0], coords[-1])
+        aspect = ax.get_aspect()
+        exaggeration = float(aspect) if isinstance(aspect, (int, float)) else 1.0
+        reach = geoprofile.length_2d() * CONTACT_SEGMENT_SHARE / 2.0
+
+        out = []
+
+        for s, _x, _y, answer in self.contacts.crossings(coords[0], coords[-1]):
+            if answer is None or answer.verdict == "line":
+                continue
+
+            z = float(topography.z_linear_interpol(s))
+            xs, zs = contact_segment(
+                s, z, answer.dip_direction, answer.dip, azimuth, reach, exaggeration
+            )
+            out.append((answer, s, z, xs, zs))
+
+        return out
+
     def draw_contacts(self, view, geoprofiles):
         """
         The contact planes onto the panels of `view`, as the view's own data.
 
-        A segment through each crossing that holds, at the apparent dip the
-        plane has in that profile -- the section's own azimuth, taken off its
-        two ends, in the same grid north the plane was read in. Solid where the
-        contact holds, dashed where it is loose. Black on a white halo, because
-        it lies over units of every colour and has to read on all of them.
+        Solid where the contact holds, dashed where it is loose. Black on a
+        white halo, because it lies over units of every colour and has to read
+        on all of them.
         """
 
         if self.contacts is None or not self.contacts_shown:
@@ -3422,30 +3465,8 @@ class ProfilesWindow(QtWidgets.QMainWindow):
 
         halo = [effects.withStroke(linewidth=3.2, foreground="white", alpha=0.85)]
 
-        for ndx, (ax, crossings) in enumerate(
-            zip(view.axes, self.contact_crossings(geoprofiles))
-        ):
-            geoprofile = geoprofiles[ndx]
-            topography = geoprofile.topo_profile
-
-            if topography is None:
-                continue
-
-            coords = geoprofiles.profilers.lines[ndx].coords
-            azimuth = section_azimuth(coords[0], coords[-1])
-            aspect = ax.get_aspect()
-            exaggeration = float(aspect) if isinstance(aspect, (int, float)) else 1.0
-            reach = geoprofile.length_2d() * CONTACT_SEGMENT_SHARE / 2.0
-
-            for s, answer in crossings:
-                if answer is None or answer.verdict == "line":
-                    continue
-
-                z = float(topography.z_linear_interpol(s))
-                xs, zs = contact_segment(
-                    s, z, answer.dip_direction, answer.dip, azimuth, reach, exaggeration
-                )
-
+        for ndx, ax in enumerate(view.axes):
+            for answer, s, z, xs, zs in self.contact_marks(geoprofiles, ndx, ax):
                 ax.plot(
                     xs, zs,
                     color="black",
@@ -3461,6 +3482,42 @@ class ProfilesWindow(QtWidgets.QMainWindow):
                     [s], [z], marker="o", markersize=4.0, color="black",
                     markeredgecolor="white", markeredgewidth=0.8, linestyle="None",
                 )
+
+    def describe_contact(self, geoprofiles, ndx, s, z, ax):
+        """
+        The contact plane under the cursor, said in full, or None.
+
+        Measured in pixels from the segment as drawn, as `describe_unit`
+        measures from the ground: the hand points at what it sees, and a
+        segment at an exaggeration of five is not where its metres would put
+        it at one. The nearest segment within `HOVER_PX` answers.
+
+        Asked before the unit, because a segment lies over the ground and the
+        two would otherwise compete for the same pixels -- and the plane is
+        the more particular thing to have pointed at.
+        """
+
+        if s is None or z is None or geoprofiles is None:
+            return None
+
+        cursor = np.asarray(ax.transData.transform((s, z)))
+        best = None
+
+        for mark in self.contact_marks(geoprofiles, ndx, ax):
+            _, _, _, xs, zs = mark
+            a = np.asarray(ax.transData.transform((xs[0], zs[0])))
+            b = np.asarray(ax.transData.transform((xs[1], zs[1])))
+            distance = point_to_segment_px(cursor, a, b)
+
+            if distance <= HOVER_PX and (best is None or distance < best[0]):
+                best = (distance, mark)
+
+        if best is None:
+            return None
+
+        answer, at, ground, xs, zs = best[1]
+
+        return contact_tip(answer, at, ground, xs, zs)
 
     # -- what the panels are showing, said beside them --------------------
 
@@ -3986,6 +4043,62 @@ def contact_segment(s, z, dip_direction, dip, azimuth, reach, exaggeration=1.0):
     sign = -1.0 if lean >= 0.0 else 1.0
 
     return [s - run, s + run], [z - sign * drop, z + sign * drop]
+
+
+def point_to_segment_px(point, a, b):
+    """Distance from `point` to the segment `a`-`b`, all three in pixels."""
+
+    along = b - a
+    span = float(along @ along)
+
+    if span <= 0.0:
+        return float(np.hypot(*(point - a)))
+
+    t = min(1.0, max(0.0, float((point - a) @ along) / span))
+
+    return float(np.hypot(*(point - (a + t * along))))
+
+
+def contact_tip(answer, s, ground, xs, zs):
+    """
+    What a contact plane is, for the tooltip over its segment.
+
+    The plane as read and the plane as drawn, both: the section shows an
+    apparent dip, and the true one is what anybody comparing it with a compass
+    reading will want. Then what the plane is worth -- the verdict, the lever
+    the gate judged it on, how far it may tilt -- and where it came from: the
+    window it was read over and the stretch of contact it holds for, which is
+    how much of the contact this one segment speaks for.
+    """
+
+    contact = answer.contact
+    a, b = contact.units
+
+    falls = "the end" if zs[1] < zs[0] else "the start"
+    apparent = math.degrees(math.atan2(abs(zs[1] - zs[0]), abs(xs[1] - xs[0]))) \
+        if xs[1] != xs[0] else 90.0
+
+    verdict = (
+        "held" if answer.verdict == "held"
+        else "loose: the trace turns, but the plane may tilt about it"
+    )
+
+    s0, s1 = answer.run
+    lines = [
+        f"contact {a} | {b}",
+        f"plane {answer.dip_direction:03.0f}/{answer.dip:.0f} (grid north)",
+        f"in this profile {apparent:.0f} deg towards {falls}",
+        f"{verdict}; lever {answer.lever:.0f} m, may tilt {answer.wobble:.0f} deg",
+        f"read over {answer.window:.0f} m of contact; holds for "
+        f"{(s1 - s0) / 1000.0:.2f} km of its {contact.length / 1000.0:.2f}",
+    ]
+
+    if contact.kind:
+        lines.append(f"mapped as: {contact.kind}")
+
+    lines.append(f"{s / 1000.0:.2f} km along, ground at {ground:.0f} m")
+
+    return "\n".join(lines)
 
 
 class ContactsDialog(QtWidgets.QDialog):
