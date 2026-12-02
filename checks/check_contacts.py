@@ -289,15 +289,13 @@ def section_check(folder, dem_path, frame, held, contacts):
             f"halos at {whites}, lines at {blacks}",
         )
 
-        # The map numbers each profile at its start, as its panel is numbered.
-        lines = window.geoprofiles.profilers.lines
-        shown = [label for label in window.profile_numbers if label.get_visible()]
+        # The map numbers each profile at its start, as its panel is numbered --
+        # or where it comes into view, the start being off the map.
+        ok, where = numbers_where_expected(window)
         check(
-            "the map numbers the profiles 1-3 at their starts, as the panels are",
-            [label.get_text() for label in shown] == ["1", "2", "3"]
-            and all(np.allclose(label.xy, line.coords[0, :2])
-                    for label, line in zip(shown, lines)),
-            str([(label.get_text(), tuple(round(v) for v in label.xy)) for label in shown]),
+            "the map numbers the profiles 1-3, at their starts or where they enter the view",
+            ok and len(where) == 3,
+            str(where),
         )
 
         entries = window._section_legend_entries(window.geoprofiles)
@@ -386,6 +384,25 @@ def remembering_check(folder, window, source_ndx):
         and kept_exclusions(*where, store) == (set(), {"Lower", "Upper"}),
         str(kept_exclusions(*where, store)),
     )
+
+
+def numbers_where_expected(window):
+    """Whether every shown number is 1..n, each where `number_anchor` puts its line's."""
+
+    from gsurf.tools.profiles import number_anchor
+
+    lines = window.geoprofiles.profilers.lines
+    axes = window.map_view.axes
+    view = (*axes.get_xlim(), *axes.get_ylim())
+    shown = [label for label in window.profile_numbers if label.get_visible()]
+    wanted = [number_anchor(tuple(line.coords[0, :2]), tuple(line.coords[-1, :2]), view)
+              for line in lines]
+    wanted = [(str(n + 1), anchor[0]) for n, anchor in enumerate(wanted) if anchor]
+
+    return (
+        [label.get_text() for label in shown] == [text for text, _ in wanted]
+        and all(np.allclose(label.xy, point) for label, (_, point) in zip(shown, wanted))
+    ), [(label.get_text(), tuple(round(v) for v in label.xy)) for label in shown]
 
 
 def keeping_check(folder, window, session, source_ndx, lines_ndx):
@@ -488,15 +505,83 @@ def points_check(window):
     labels = [h.get_label() for h in window.map_view.legend_handles()]
     check("the map's legend explains the points", "contact plane, held" in labels)
 
-    window.map_contacts_action.setChecked(False)
+    # Through the legend, as a click does it: the entry's switch is the menu's.
+    handle = next(h for h in window.map_view.legend_handles()
+                  if h.get_label() == "contact plane, held")
+    switch, values = handle._gsurf_switch
+    switch.toggle(values)
     check(
-        "switched off on the map, the points go and the panels keep their planes",
-        len(window.contact_points_held.get_xdata()) == 0
-        and "contact plane, held" not in [h.get_label() for h in window.map_view.legend_handles()]
+        "a click on the legend entry is the menu's switch: points off, panels untouched",
+        not window.map_contacts_action.isChecked() and switch.is_hidden(values)
+        and len(window.contact_points_held.get_xdata()) == 0
+        and "contact plane, held" in [h.get_label() for h in window.map_view.legend_handles()]
         and any(len(window.contact_marks(window.geoprofiles, n, ax))
                 for n, ax in enumerate(window.bundle.view.axes)),
     )
-    window.map_contacts_action.setChecked(True)
+
+    switch.toggle(values)
+    check(
+        "clicked again, the entry and the menu are both back on",
+        window.map_contacts_action.isChecked()
+        and len(window.contact_points_held.get_xdata()) == held,
+    )
+
+    lighting_check(window)
+
+
+def lighting_check(window):
+    """Pointed at in either place, a plane lights up in both, blinks, and goes out."""
+
+    ndx, s, x, y = window._contact_points[0]
+    ax = window.bundle.view.axes[ndx]
+    mark = next(m for m in window.contact_marks(window.geoprofiles, ndx, ax) if abs(m[1] - s) < 0.5)
+    _, _, _, xs, zs = mark
+
+    # From the panel: the cursor on the segment, as `_on_section_hover` has it.
+    class Event:
+        inaxes, xdata, ydata = ax, xs[0] + 0.75 * (xs[1] - xs[0]), zs[0] + 0.75 * (zs[1] - zs[0])
+
+    window._on_section_hover(Event, window.bundle)
+    ring = (list(window.contact_ring.get_xdata()), list(window.contact_ring.get_ydata()))
+    check(
+        "the cursor on a segment rings its point on the map, and marks the segment",
+        ring == ([x], [y]) and window._lit_segment is not None
+        and window._lit_segment in ax.lines and window._blink.isActive(),
+        str(ring),
+    )
+
+    for _ in range(12):
+        window._blink_tick() if window._blink.isActive() else None
+    check(
+        "it blinks and then stays lit",
+        not window._blink.isActive() and window.contact_ring.get_visible()
+        and window._lit_segment.get_visible(),
+    )
+
+    window._on_section_leave(None)
+    check(
+        "leaving the panel puts both out",
+        window._lit is None and len(window.contact_ring.get_xdata()) == 0
+        and window._lit_segment is None,
+    )
+
+    # From the map: the cursor on the point.
+    window._on_map_hover(x, y)
+    check(
+        "the cursor on a point on the map lights the segment in its panel",
+        window._lit == (ndx, round(s, 2)) and window._lit_segment in ax.lines,
+    )
+
+    tip = window.describe_point(ndx, s)
+    check(
+        "and says what it is, naming the profile",
+        tip is not None and tip.startswith(f"profile {ndx + 1}\n") and "plane " in tip,
+        (tip or "nothing").split("\n")[0],
+    )
+
+    far_x, far_y = x + 5000.0, y + 5000.0
+    window._on_map_hover(far_x, far_y)
+    check("off the point, it goes out", window._lit is None)
 
 
 def switches_check(window, session):
@@ -549,15 +634,36 @@ def numbers_check(window):
     window.reverse()
     window.update_bundle()
 
-    lines = window.geoprofiles.profilers.lines
-    shown = [label for label in window.profile_numbers if label.get_visible()]
+    ok, where = numbers_where_expected(window)
+    check("reversed, each number moves with its panel's line", ok and len(where) == 3, str(where))
 
+    # Zoomed into the middle of profile 2, its start far off the map.
+    line = window.geoprofiles.profilers.lines[1].coords
+    mx, my = (line[0, 0] + line[-1, 0]) / 2.0, (line[0, 1] + line[-1, 1]) / 2.0
+    axes = window.map_view.axes
+    framing = (axes.get_xlim(), axes.get_ylim())
+    axes.set_xlim(mx - 150.0, mx + 150.0)
+    axes.set_ylim(my - 150.0, my + 150.0)
+
+    ok, where = numbers_where_expected(window)
+    two = [label for label in window.profile_numbers
+           if label.get_visible() and label.get_text() == "2"]
+    inside = two and (mx - 150.0 < two[0].xy[0] < mx + 150.0
+                      and my - 150.0 < two[0].xy[1] < my + 150.0)
     check(
-        "reversed, each number moves to the start of its panel's line",
-        [label.get_text() for label in shown] == ["1", "2", "3"]
-        and all(np.allclose(label.xy, line.coords[0, :2])
-                for label, line in zip(shown, lines)),
+        "zoomed into the middle of a profile, its number is still on the map, on its line",
+        ok and bool(inside),
+        str(where),
     )
+
+    window.map_view.axes.set_xlim(mx + 1e6, mx + 1e6 + 300.0)
+    check(
+        "a profile out of the view has no number",
+        not any(label.get_visible() for label in window.profile_numbers),
+    )
+
+    axes.set_xlim(*framing[0])
+    axes.set_ylim(*framing[1])
 
     window.num_profiles = 1
     window.update_bundle()

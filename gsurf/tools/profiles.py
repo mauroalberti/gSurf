@@ -220,6 +220,12 @@ SURFICIAL_UNITS = re.compile(
 # plane read off a contact and one measured on a trace read at the same scale.
 CONTACT_SEGMENT_SHARE = 1.0 / 20.0
 
+# A plane pointed at, lit in the panel and on the map: an orange that is none
+# of the units' and reads over black, blinked this many times at this rate.
+LIT_COLOUR = "#ff8c00"
+LIT_BLINKS = 3
+LIT_BLINK_MS = 110
+
 # How far beyond the start of its line a profile's number sits on the map, in
 # points: clear of the handle's 7-point marker, near enough to be its line's.
 PROFILE_NUMBER_OFFSET_PT = 13.0
@@ -305,6 +311,20 @@ class SectionCanvas(QtWidgets.QWidget):
         # panel has to come out of a full draw with its section still on it.
         self.background = self.canvas.copy_from_bbox(self.view.figure.bbox)
         self._draw_data()
+
+    def refresh(self):
+        """The data as it now stands, blitted again: an artist added or hidden since."""
+
+        for artist in self.view.data_artists():
+            artist.set_animated(True)
+
+        if self.background is None:
+            self.canvas.draw()
+            return
+
+        self.canvas.restore_region(self.background)
+        self._draw_data()
+        self.canvas.blit(self.view.figure.bbox)
 
     def redraw(self, geoprofiles):
         """The new data onto panels that have not moved."""
@@ -1902,6 +1922,8 @@ class ProfilesWindow(QtWidgets.QMainWindow):
         self.map_view.pressed.connect(self._on_map_pressed)
         self.map_view.dragged.connect(self._on_map_dragged)
         self.map_view.released.connect(self._on_map_released)
+        self.map_view.hovered.connect(self._on_map_hover)
+        self.map_view.hover_off.connect(self._map_hover_off)
 
         central = QtWidgets.QWidget()
         layout = QtWidgets.QHBoxLayout(central)
@@ -2505,6 +2527,12 @@ class ProfilesWindow(QtWidgets.QMainWindow):
         # when it shrinks, never removed: they are registered with the blitting
         # and a removed artist would be drawn from a list that still held it.
         self.profile_numbers = []
+        self._number_lines = []
+
+        # Before the draw that follows a zoom or a pan, so the numbers are
+        # already where they belong when that draw blits them.
+        axes.callbacks.connect("xlim_changed", self.place_profile_numbers)
+        axes.callbacks.connect("ylim_changed", self.place_profile_numbers)
 
         # Where the bundle crosses a contact that holds a plane: the section's
         # segments, found on the map. Black as they are, white-edged to stand
@@ -2516,6 +2544,21 @@ class ProfilesWindow(QtWidgets.QMainWindow):
         self.contact_points_loose = self.map_view.add_animated(
             axes.add_line(Line2D([], [], **contact_point_style(held=False)))
         )
+
+        # The ring that lights a point up when its segment is pointed at in a
+        # panel, or the point itself on the map. See `light_contact`.
+        self.contact_ring = self.map_view.add_animated(
+            axes.add_line(Line2D([], [], linestyle="None", marker="o", markersize=15,
+                                 markerfacecolor="none", markeredgecolor=LIT_COLOUR,
+                                 markeredgewidth=2.6, zorder=10))
+        )
+        self._contact_points = []     # (profile index, s, x, y) of every drawn plane
+        self._lit = None              # (profile index, s) lit, or None
+        self._lit_segment = None      # its highlight on the panel, while there is one
+        self._blinks_left = 0
+        self._blink = QtCore.QTimer(self)
+        self._blink.setInterval(LIT_BLINK_MS)
+        self._blink.timeout.connect(self._blink_tick)
 
         # The reach drawn where it is decided. A trace is on the map as a thin
         # backdrop line if it was opened as one, but the part of it a plane is
@@ -2576,14 +2619,18 @@ class ProfilesWindow(QtWidgets.QMainWindow):
                 )
             )
 
-        # Explained but not switched here: `Section > Show contact planes on
-        # the map` is the switch, and it is kept between runs, which a legend
-        # entry's state is not. Two switches for one thing would disagree.
-        if self.contacts is not None and self.contacts_on_map:
-            handles.append(Line2D([], [], label="contact plane, held",
-                                  **contact_point_style(held=True)))
-            handles.append(Line2D([], [], label="contact plane, loose",
-                                  **contact_point_style(held=False)))
+        # Switched from here as from the menu, and through the menu: the
+        # entry's switch *is* `Section > Show contact planes on the map`, so the
+        # two cannot disagree, and what a click leaves is kept between runs as
+        # the menu's state is. Listed whenever there is a reading, greyed when
+        # off, so that the click that put them away can bring them back.
+        if self.contacts is not None:
+            switch = (ActionSwitch(self.map_contacts_action), ("contact planes",))
+
+            for held, label in ((True, "contact plane, held"), (False, "contact plane, loose")):
+                handle = Line2D([], [], label=label, **contact_point_style(held=held))
+                handle._gsurf_switch = switch
+                handles.append(handle)
 
         return handles
 
@@ -3058,7 +3105,7 @@ class ProfilesWindow(QtWidgets.QMainWindow):
         canvas.canvas.mpl_connect(
             "motion_notify_event", lambda event, c=canvas: self._on_section_hover(event, c)
         )
-        canvas.canvas.mpl_connect("figure_leave_event", lambda _event: hide_unit_tip())
+        canvas.canvas.mpl_connect("figure_leave_event", self._on_section_leave)
 
         return canvas
 
@@ -3188,6 +3235,12 @@ class ProfilesWindow(QtWidgets.QMainWindow):
 
         return None
 
+    def _on_section_leave(self, _event):
+        hide_unit_tip()
+
+        if self._lit is not None:
+            self.clear_lit()
+
     def _on_section_hover(self, event, canvas):
         if event.inaxes is None or canvas is not self.stack.currentWidget():
             hide_unit_tip()
@@ -3218,10 +3271,22 @@ class ProfilesWindow(QtWidgets.QMainWindow):
             hide_unit_tip()
             return
 
-        text = self.describe_contact(
+        mark = self.find_contact_mark(
             geoprofiles, ndx, event.xdata, event.ydata, event.inaxes
-        ) or self.describe_unit(
-            geoprofiles[ndx], event.xdata, event.ydata, event.inaxes, which
+        )
+
+        # Its place on the map lit up with it -- from the bundle only, whose
+        # profile numbers are the map's.
+        if mark is not None and canvas is self.bundle:
+            self.light_contact(ndx, mark[1])
+        elif self._lit is not None:
+            self.clear_lit()
+
+        text = (
+            contact_tip(*mark) if mark is not None
+            else self.describe_unit(
+                geoprofiles[ndx], event.xdata, event.ydata, event.inaxes, which
+            )
         )
         show_unit_tip(text, canvas.canvas)
 
@@ -3824,6 +3889,18 @@ class ProfilesWindow(QtWidgets.QMainWindow):
         the more particular thing to have pointed at.
         """
 
+        mark = self.find_contact_mark(geoprofiles, ndx, s, z, ax)
+
+        if mark is None:
+            return None
+
+        answer, at, ground, xs, zs = mark
+
+        return contact_tip(answer, at, ground, xs, zs)
+
+    def find_contact_mark(self, geoprofiles, ndx, s, z, ax):
+        """The drawn segment under the cursor at `(s, z)` on `ax`, or None."""
+
         if s is None or z is None or geoprofiles is None:
             return None
 
@@ -3839,12 +3916,159 @@ class ProfilesWindow(QtWidgets.QMainWindow):
             if distance <= HOVER_PX and (best is None or distance < best[0]):
                 best = (distance, mark)
 
+        return None if best is None else best[1]
+
+    # -- a plane lit in both places at once -------------------------------
+
+    def light_contact(self, ndx, s):
+        """
+        Light up the plane at `s` on profile `ndx`: its point on the map, its segment in the panel.
+
+        Lit in both at once whichever was pointed at, and blinked three times
+        on the way in: a ring appearing somewhere on a map the eye is not on is
+        easy to miss, and a blink is what pulls the eye across from the other
+        window. Then it stays lit until the cursor moves off.
+
+        The segment only on the bundle, and only while it is on show: the
+        profile index is the bundle's, and the single profile of a drag or an
+        exploded one is numbered differently.
+        """
+
+        key = (int(ndx), round(float(s), 2))
+
+        if key == self._lit:
+            return
+
+        self.clear_lit(redraw=False)
+
+        point = next(
+            ((x, y) for n, at, x, y in self._contact_points
+             if n == ndx and abs(at - s) < 0.5),
+            None,
+        )
+
+        if point is None:
+            return
+
+        self._lit = key
+        self.contact_ring.set_data([point[0]], [point[1]])
+
+        if (
+            self.bundle is not None and self.stack.currentWidget() is self.bundle
+            and ndx < len(self.bundle.view.axes)
+        ):
+            ax = self.bundle.view.axes[ndx]
+            mark = next(
+                (m for m in self.contact_marks(self.geoprofiles, ndx, ax)
+                 if abs(m[1] - s) < 0.5),
+                None,
+            )
+
+            if mark is not None:
+                _, _, _, xs, zs = mark
+                (self._lit_segment,) = ax.plot(
+                    xs, zs, color=LIT_COLOUR, linewidth=5.0, alpha=0.65,
+                    solid_capstyle="round", animated=True,
+                )
+
+        self._blinks_left = 2 * LIT_BLINKS
+        self._blink.start()
+        self._show_lit()
+
+    def clear_lit(self, redraw=True):
+        """Nothing lit, in either place."""
+
+        self._blink.stop()
+        self._lit = None
+        self.contact_ring.set_data([], [])
+
+        if self._lit_segment is not None:
+            # Gone already if the panel has been redrawn since: the view's
+            # `update` takes every artist off its axes.
+            if self._lit_segment.axes is not None:
+                self._lit_segment.remove()
+
+            self._lit_segment = None
+
+        if redraw:
+            self._show_lit()
+
+    def _blink_tick(self):
+        self._blinks_left -= 1
+        shown = self._blinks_left % 2 == 0
+
+        self.contact_ring.set_visible(shown)
+
+        if self._lit_segment is not None:
+            self._lit_segment.set_visible(shown)
+
+        if self._blinks_left <= 0:
+            self._blink.stop()
+            self.contact_ring.set_visible(True)
+
+            if self._lit_segment is not None:
+                self._lit_segment.set_visible(True)
+
+        self._show_lit()
+
+    def _show_lit(self):
+        self.map_view.blit()
+
+        if self.bundle is not None and self.stack.currentWidget() is self.bundle:
+            self.bundle.refresh()
+
+    def _on_map_hover(self, x, y):
+        """
+        A drawn plane's point under the cursor: light it, and say what it is.
+
+        Within `HOVER_PX` on screen, the nearest; only while the points are on
+        the map, and never while a handle is being dragged.
+        """
+
+        if (
+            x is None or self.dragging or self.contacts is None
+            or not self.contacts_on_map or not self._contact_points
+        ):
+            self._map_hover_off()
+            return
+
+        cursor = np.asarray(self.map_view.display_xy(x, y))
+        best = None
+
+        for ndx, s, px, py in self._contact_points:
+            distance = float(np.hypot(*(np.asarray(self.map_view.display_xy(px, py)) - cursor)))
+
+            if distance <= HOVER_PX and (best is None or distance < best[0]):
+                best = (distance, ndx, s)
+
         if best is None:
+            self._map_hover_off()
+            return
+
+        _, ndx, s = best
+        self.light_contact(ndx, s)
+
+        text = self.describe_point(ndx, s)
+        show_unit_tip(text, self.map_view.canvas)
+
+    def _map_hover_off(self):
+        if self._lit is not None:
+            self.clear_lit()
+            hide_unit_tip()
+
+    def describe_point(self, ndx, s):
+        """The tooltip of the plane at `s` on profile `ndx`, as the panel would say it."""
+
+        if self.bundle is None or self.geoprofiles is None or ndx >= len(self.bundle.view.axes):
             return None
 
-        answer, at, ground, xs, zs = best[1]
+        ax = self.bundle.view.axes[ndx]
 
-        return contact_tip(answer, at, ground, xs, zs)
+        for answer, at, ground, xs, zs in self.contact_marks(self.geoprofiles, ndx, ax):
+            if abs(at - s) < 0.5:
+                return f"profile {ndx + 1}\n" + contact_tip(answer, at, ground, xs, zs)
+
+        return None
 
     # -- what the panels are showing, said beside them --------------------
 
@@ -4033,6 +4257,10 @@ class ProfilesWindow(QtWidgets.QMainWindow):
 
         start = perf_counter()
 
+        # The bundle a lit plane belonged to is being dragged away.
+        if self._lit is not None:
+            self.clear_lit(redraw=False)
+
         geoprofiles, problem = self._compute(1)
 
         if geoprofiles is None:
@@ -4071,6 +4299,10 @@ class ProfilesWindow(QtWidgets.QMainWindow):
         """
 
         start = perf_counter()
+
+        # What was lit belongs to the bundle being replaced.
+        if getattr(self, "_lit", None) is not None:
+            self.clear_lit(redraw=False)
 
         geoprofiles, problem = self._compute(self.num_profiles)
 
@@ -4207,16 +4439,22 @@ class ProfilesWindow(QtWidgets.QMainWindow):
         """
 
         held, loose = [], []
+        self._contact_points = []
 
-        if self.contacts is not None and self.contacts_on_map and geoprofiles is not None:
-            for line in geoprofiles.profilers.lines:
+        if self.contacts is not None and geoprofiles is not None:
+            for ndx, line in enumerate(geoprofiles.profilers.lines):
                 coords = line.coords
 
-                for _s, x, y, answer in self.contacts.crossings(coords[0], coords[-1]):
+                for s, x, y, answer in self.contacts.crossings(coords[0], coords[-1]):
                     if answer is None or answer.verdict == "line":
                         continue
 
-                    (held if answer.verdict == "held" else loose).append((x, y))
+                    # Kept whether shown or not: a segment pointed at in a
+                    # panel lights its place on the map even with the points off.
+                    self._contact_points.append((ndx, s, x, y))
+
+                    if self.contacts_on_map:
+                        (held if answer.verdict == "held" else loose).append((x, y))
 
         for artist, points in ((self.contact_points_held, held),
                                (self.contact_points_loose, loose)):
@@ -4256,16 +4494,48 @@ class ProfilesWindow(QtWidgets.QMainWindow):
                 label.set_visible(False)
                 continue
 
-            coords = lines[ndx].coords
-            (x0, y0), (x1, y1) = coords[0, :2], coords[-1, :2]
+            label.set_text(str(ndx + 1))
+
+        self._number_lines = [
+            (tuple(line.coords[0, :2]), tuple(line.coords[-1, :2])) for line in lines
+        ]
+        self.place_profile_numbers()
+
+    def place_profile_numbers(self, *_):
+        """
+        Each number where it can be seen: at its profile's start, or where it enters the view.
+
+        Called again on every change of the map's limits, which is what keeps
+        a number on screen while zooming into the middle of a section -- the
+        start is then far off, and a number left there labels nothing. Inside
+        the view it is backed off along the line beyond the start, as before;
+        brought in from outside it sits on the line where the line comes in.
+        """
+
+        lines = getattr(self, "_number_lines", [])
+        axes = self.map_view.axes
+        view = (*axes.get_xlim(), *axes.get_ylim())
+
+        for ndx, label in enumerate(self.profile_numbers):
+            if ndx >= len(lines):
+                label.set_visible(False)
+                continue
+
+            (x0, y0), (x1, y1) = lines[ndx]
+            anchor = number_anchor((x0, y0), (x1, y1), view)
+
+            if anchor is None:
+                label.set_visible(False)
+                continue
+
+            point, at_start = anchor
             length = math.hypot(x1 - x0, y1 - y0) or 1.0
 
             # The map keeps an equal aspect, so a direction in metres is the
             # same direction on screen and the offset can be given in points.
-            back = PROFILE_NUMBER_OFFSET_PT / length
+            back = PROFILE_NUMBER_OFFSET_PT / length if at_start else 0.0
 
-            label.set_text(str(ndx + 1))
-            label.xy = (float(x0), float(y0))
+            label.xy = point
             label.xyann = (-(x1 - x0) * back, -(y1 - y0) * back)
             label.set_visible(True)
 
@@ -4415,6 +4685,68 @@ def _dock_style():
         markersize=6,
         segment_scale_factor=20.0,
     )
+
+
+class ActionSwitch:
+    """
+    A checkable menu action, seen by the map's legend as one of its switches.
+
+    `MapView` switches an entry through `is_hidden` and `toggle`, which is all
+    a layer or `ToolLayers` offers; this offers the same two by asking the
+    action. Toggling the action runs its slot, which does the switching and
+    keeps the state -- so a click in the legend and a click in the menu are
+    one click.
+    """
+
+    def __init__(self, action):
+        self.action = action
+
+    def is_hidden(self, values):
+        return not self.action.isChecked()
+
+    def toggle(self, values):
+        self.action.toggle()
+
+        return self.action.isChecked()
+
+
+def number_anchor(start, end, view, inset=0.03):
+    """
+    Where a profile's number goes in the view `(xmin, xmax, ymin, ymax)`, or None.
+
+    `(point, at_start)`: the profile's start while it is in view, else the
+    point where the line enters the view, kept `inset` of the view in from its
+    edge so the label is not cut by it. None where the line misses the view,
+    whose number would otherwise be pinned to a profile nobody can see.
+
+    Liang-Barsky on the inset box: the parameters at which the segment crosses
+    each pair of edges, the latest entry and the earliest exit.
+    """
+
+    xmin, xmax, ymin, ymax = view
+    dx_in, dy_in = (xmax - xmin) * inset, (ymax - ymin) * inset
+    xmin, xmax, ymin, ymax = xmin + dx_in, xmax - dx_in, ymin + dy_in, ymax - dy_in
+
+    (x0, y0), (x1, y1) = start, end
+
+    if xmin <= x0 <= xmax and ymin <= y0 <= ymax:
+        return (float(x0), float(y0)), True
+
+    t_in, t_out = 0.0, 1.0
+
+    for delta, low, high, origin in ((x1 - x0, xmin, xmax, x0), (y1 - y0, ymin, ymax, y0)):
+        if delta == 0.0:
+            if not low <= origin <= high:
+                return None
+            continue
+
+        a, b = (low - origin) / delta, (high - origin) / delta
+        t_in, t_out = max(t_in, min(a, b)), min(t_out, max(a, b))
+
+    if t_in > t_out:
+        return None
+
+    return (float(x0 + t_in * (x1 - x0)), float(y0 + t_in * (y1 - y0))), False
 
 
 def contact_point_style(held):
