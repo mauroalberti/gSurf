@@ -206,6 +206,18 @@ def section_check(folder, dem_path, frame, held):
                 window.describe_contact(window.geoprofiles, 1, at, top, middle) is None,
             )
 
+        # Every halo under every line: a segment's own halo used to come down
+        # over the one drawn before it, and cut it where two were close.
+        whites = [i for i, line in enumerate(middle.lines)
+                  if line.get_color() == "white" and len(line.get_xdata()) == 2]
+        blacks = [i for i, line in enumerate(middle.lines)
+                  if line.get_color() == "black" and len(line.get_xdata()) == 2]
+        check(
+            "every halo goes down before any black line, one halo per segment",
+            whites and len(whites) == len(blacks) and max(whites) < min(blacks),
+            f"halos at {whites}, lines at {blacks}",
+        )
+
         entries = window._section_legend_entries(window.geoprofiles)
         check(
             "the legend names the contact planes",

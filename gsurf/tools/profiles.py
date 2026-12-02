@@ -3472,28 +3472,44 @@ class ProfilesWindow(QtWidgets.QMainWindow):
         Solid where the contact holds, dashed where it is loose. Black on a
         white halo, because it lies over units of every colour and has to read
         on all of them.
+
+        **All the halos of a panel, then all the lines, then all the dots.**
+        Each segment carried its own halo as a path effect, and a path effect
+        is drawn with its line: so the next segment's halo went down *over* the
+        last one's black, and where two crossings were close a held plane came
+        out cut into pieces -- dashed, which is the symbol for loose. Three
+        passes put every white under every black. Order and not `zorder`,
+        because `SectionCanvas` blits the artists in the order the axes hold
+        them and does not sort them.
+
+        The halo is solid under a dashed line too, so the dashes are black on
+        white rather than black on whatever unit is underneath.
         """
 
         if self.contacts is None or not self.contacts_shown:
             return
 
-        import matplotlib.patheffects as effects
-
-        halo = [effects.withStroke(linewidth=3.2, foreground="white", alpha=0.85)]
-
         for ndx, ax in enumerate(view.axes):
-            for answer, s, z, xs, zs in self.contact_marks(geoprofiles, ndx, ax):
+            marks = self.contact_marks(geoprofiles, ndx, ax)
+
+            for _answer, _s, _z, xs, zs in marks:
+                ax.plot(
+                    xs, zs, color="white", alpha=0.85, linewidth=3.4,
+                    solid_capstyle="round",
+                )
+
+            for answer, _s, _z, xs, zs in marks:
                 ax.plot(
                     xs, zs,
                     color="black",
                     linewidth=1.6,
                     linestyle="-" if answer.verdict == "held" else "--",
-                    path_effects=halo,
                     solid_capstyle="round",
                 )
-                # Edged rather than haloed: a halo on the dot is a white disc
-                # laid over the middle of its own segment, which then reads as
-                # dashed whether it is or not.
+
+            # Edged rather than haloed: a halo on the dot would be a white disc
+            # over the middle of its own segment.
+            for _answer, s, z, _xs, _zs in marks:
                 ax.plot(
                     [s], [z], marker="o", markersize=4.0, color="black",
                     markeredgecolor="white", markeredgewidth=0.8, linestyle="None",
