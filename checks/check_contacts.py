@@ -289,6 +289,17 @@ def section_check(folder, dem_path, frame, held, contacts):
             f"halos at {whites}, lines at {blacks}",
         )
 
+        # The map numbers each profile at its start, as its panel is numbered.
+        lines = window.geoprofiles.profilers.lines
+        shown = [label for label in window.profile_numbers if label.get_visible()]
+        check(
+            "the map numbers the profiles 1-3 at their starts, as the panels are",
+            [label.get_text() for label in shown] == ["1", "2", "3"]
+            and all(np.allclose(label.xy, line.coords[0, :2])
+                    for label, line in zip(shown, lines)),
+            str([(label.get_text(), tuple(round(v) for v in label.xy)) for label in shown]),
+        )
+
         entries = window._section_legend_entries(window.geoprofiles)
         check(
             "the legend names the contact planes",
@@ -303,6 +314,8 @@ def section_check(folder, dem_path, frame, held, contacts):
         check("switched off, they leave the panels", gone)
 
         remembering_check(folder, window, source_ndx)
+        keeping_check(folder, window, session, source_ndx, lines_ndx)
+        numbers_check(window)
 
     finally:
         window.close()
@@ -370,6 +383,112 @@ def remembering_check(folder, window, source_ndx):
         stopped.startswith("stopped")
         and kept_exclusions(*where, store) == (set(), {"Lower", "Upper"}),
         str(kept_exclusions(*where, store)),
+    )
+
+
+def keeping_check(folder, window, session, source_ndx, lines_ndx):
+    """
+    A reading written to the cache, loaded by the next window, and dropped once stale.
+
+    Off-screen the window has no cache, which is what keeps the checks off a
+    real run's readings; this one is handed a directory of its own.
+    """
+
+    import os
+
+    from gsurf.tools import profiles as tool
+
+    cache = Path(folder) / "cache"
+    window.contacts_cache = cache
+
+    said = window.read_contacts(source_ndx, ["Landslide"], lines_ndx=lines_ndx)
+    kept = list(cache.glob("*.npz"))
+    check(
+        "a finished reading is kept in the cache, once",
+        len(kept) == 1 and "kept from last time" not in said,
+        f"{[p.name for p in kept]}",
+    )
+
+    again = window.read_contacts(source_ndx, ["Landslide"], lines_ndx=lines_ndx)
+    check(
+        "asked again for the same, it is loaded and not read",
+        "kept from last time" in again,
+        again.splitlines()[-1],
+    )
+
+    before = window.contacts.held_planes()
+    store = window.contacts_store
+
+    other = tool.ProfilesWindow(session, num_profiles=3, offset=200.0)
+
+    try:
+        other.contacts_store, other.contacts_cache = store, cache
+        back = other.reload_contacts()
+        check(
+            "the next window puts the last reading back, as it was",
+            back and other.contacts.held_planes() == before
+            and other.contacts_source == window.contacts_source
+            and other.show_contacts_action.isChecked(),
+            f"{len(before)} held planes",
+        )
+
+        tip = other.contacts.at(before[0]["x"], before[0]["y"])
+        check(
+            "and the line types come back with it",
+            tip is not None and tip.kind in ("fault", "stratigraphic"),
+            str(tip.kind if tip else None),
+        )
+
+        # The polygons edited since: the key changes, and nothing is put back.
+        units = Path(session.overlay.sources[source_ndx].path)
+        stamp = units.stat()
+        os.utime(units, ns=(stamp.st_atime_ns, stamp.st_mtime_ns + 1_000_000_000))
+
+        third = tool.ProfilesWindow(session, num_profiles=3, offset=200.0)
+        try:
+            third.contacts_store, third.contacts_cache = store, cache
+            check(
+                "once the polygons have changed on disk, the old reading is not put back",
+                not third.reload_contacts() and third.contacts is None,
+            )
+        finally:
+            third.close()
+            third.deleteLater()
+
+        # Off-screen with no store and no cache, as the checks always are.
+        check(
+            "a window with no cache neither keeps nor reloads",
+            tool.contacts_cache_dir() is None,
+        )
+    finally:
+        other.close()
+        other.deleteLater()
+
+
+def numbers_check(window):
+    """Reversed, the section's numbers go with the panels to the other ends."""
+
+    window.reverse()
+    window.update_bundle()
+
+    lines = window.geoprofiles.profilers.lines
+    shown = [label for label in window.profile_numbers if label.get_visible()]
+
+    check(
+        "reversed, each number moves to the start of its panel's line",
+        [label.get_text() for label in shown] == ["1", "2", "3"]
+        and all(np.allclose(label.xy, line.coords[0, :2])
+                for label, line in zip(shown, lines)),
+    )
+
+    window.num_profiles = 1
+    window.update_bundle()
+    shown = [label for label in window.profile_numbers if label.get_visible()]
+
+    check(
+        "a bundle that shrinks hides the numbers it no longer has",
+        [label.get_text() for label in shown] == ["1"],
+        str([label.get_text() for label in shown]),
     )
 
 

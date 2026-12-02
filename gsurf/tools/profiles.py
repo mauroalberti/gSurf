@@ -60,6 +60,7 @@ ground this session is not open on. The format and both readers are in
 from __future__ import annotations
 
 import json
+import os
 import math
 import re
 from contextlib import contextmanager
@@ -218,6 +219,13 @@ SURFICIAL_UNITS = re.compile(
 # the section long -- the yellow attitudes' own size (`_dock_style`), so that a
 # plane read off a contact and one measured on a trace read at the same scale.
 CONTACT_SEGMENT_SHARE = 1.0 / 20.0
+
+# How far beyond the start of its line a profile's number sits on the map, in
+# points: clear of the handle's 7-point marker, near enough to be its line's.
+PROFILE_NUMBER_OFFSET_PT = 13.0
+
+# Under the tool's settings: which reading to put back when it next opens.
+LAST_CONTACTS_KEY = "contacts_last"
 
 
 class SectionCanvas(QtWidgets.QWidget):
@@ -1811,8 +1819,10 @@ class ProfilesWindow(QtWidgets.QMainWindow):
         self.contacts_shown = True
 
         # Where the units left out are kept between runs; None off-screen, so
-        # that the checks neither read a real run's choice nor leave one.
+        # that the checks neither read a real run's choice nor leave one. The
+        # readings themselves go in the cache, by the same rule.
         self.contacts_store = settings_for(SETTINGS_NAME)
+        self.contacts_cache = contacts_cache_dir()
 
         # On, because a section whose colours are not explained anywhere is
         # what the legend was added for; off is for the run where the section
@@ -1854,9 +1864,15 @@ class ProfilesWindow(QtWidgets.QMainWindow):
         if "extent" in state:
             self.map_view.restore_framing(state["extent"])
 
+        # Before the first bundle, so that it is drawn with them.
+        reloaded = self.reload_contacts()
+
         drawn = self.update_bundle()
 
         hint = "drag an end to move the section; the bundle follows on release"
+
+        if reloaded:
+            hint += "; contact planes put back from the last reading"
 
         if self.overlay_dropped:
             detail = ", ".join(
@@ -2460,6 +2476,12 @@ class ProfilesWindow(QtWidgets.QMainWindow):
                 Line2D([], [], color="crimson", linewidth=0.7, alpha=0.5, zorder=5)
             )
         )
+
+        # The number each profile carries in the corner of its panel, put at
+        # the start of its line here. Made as the bundle needs them and hidden
+        # when it shrinks, never removed: they are registered with the blitting
+        # and a removed artist would be drawn from a list that still held it.
+        self.profile_numbers = []
 
         # The reach drawn where it is decided. A trace is on the map as a thin
         # backdrop line if it was opened as one, but the part of it a plane is
@@ -3340,9 +3362,16 @@ class ProfilesWindow(QtWidgets.QMainWindow):
         was read by then is the head of the layer, not a sample of it, and a
         section drawn off it would show planes on some contacts and silence on
         others for no reason a reader could see.
+
+        **Read once, then kept.** A finished reading is written to the cache
+        (`contacts_cache_dir`) under the key of what it was read from, and the
+        same layer, units, lines and DEM asked for again are loaded from there
+        instead of read again -- the answer would be the same, and on a sheet
+        it is ten seconds against a few hundred milliseconds. Any of them
+        changed on disk changes the key, and the reading is done afresh.
         """
 
-        from gsurf.contacts import ContactNetwork
+        from gsurf.contacts import ContactNetwork, keep_exclusions, load_network, save_network
 
         source = self.session.overlay.sources[source_ndx]
         frame = source.frame
@@ -3353,15 +3382,6 @@ class ProfilesWindow(QtWidgets.QMainWindow):
                 "contacts: open it with the column that names its units"
             )
 
-        stopped = []
-
-        def relay(done, total):
-            if progress is None or progress(done, total) is not False:
-                return True
-
-            stopped.append(True)
-            return False
-
         # The line layer that types the contacts, when one is named: each
         # plane is then said to be on a fault or on a stratigraphic contact,
         # as the sheet maps the line at that point.
@@ -3371,38 +3391,196 @@ class ProfilesWindow(QtWidgets.QMainWindow):
             lines = self.session.overlay.sources[lines_ndx].frame
             line_column = "_gsurf_category"
 
-        network = ContactNetwork.build(
-            frame, "_gsurf_category", self.session.dem,
-            exclude=sorted(excluded), lines=lines, line_column=line_column,
-            progress=relay,
-        )
+        key, kept_at = self._contacts_key(source_ndx, excluded, lines_ndx)
+        network = load_network(kept_at, key, lines, line_column) if kept_at else None
+        saved_note = ""
 
-        if stopped:
-            return "stopped: nothing was kept, and the section is as it was"
+        if network is not None:
+            saved_note = (
+                f"\n\nLoaded from the reading kept from last time "
+                f"(it took {network.seconds:.0f} s then); the layer, the units "
+                f"left out, the lines and the DEM are all as they were."
+            )
+        else:
+            stopped = []
 
-        self.contacts = network
-        self.contacts_source = (source_ndx, tuple(sorted(excluded)), lines_ndx)
+            def relay(done, total):
+                if progress is None or progress(done, total) is not False:
+                    return True
+
+                stopped.append(True)
+                return False
+
+            network = ContactNetwork.build(
+                frame, "_gsurf_category", self.session.dem,
+                exclude=sorted(excluded), lines=lines, line_column=line_column,
+                progress=relay,
+            )
+
+            if stopped:
+                return "stopped: nothing was kept, and the section is as it was"
+
+            if kept_at is not None:
+                try:
+                    save_network(network, kept_at, key)
+                except OSError as error:
+                    saved_note = f"\n\nNot kept for next time: {error}"
+
+        self._take_contacts(network, source_ndx, excluded, lines_ndx)
 
         # Kept on a read that finished, not on the dialog's OK: a choice that
         # was stopped half-way has not been seen to give anything yet.
-        from gsurf.contacts import keep_exclusions
-
         keep_exclusions(
             source.path, source.layer, source.category_field,
             excluded, {str(v) for v in frame["_gsurf_category"].dropna()},
             self.contacts_store,
         )
-        self.show_contacts_action.setEnabled(True)
-        self.show_contacts_action.setChecked(True)
-        self._redraw_contacts()
+        self._remember_last_contacts(source_ndx, excluded, lines_ndx)
 
         return (
             f"{network.describe()}.\n\n"
             f"{len(excluded)} unit(s) left out as not being bodies. A plane is "
             f"drawn solid where the stretch of contact holds one, dashed where "
             f"it is loose, and not at all where the contact runs too straight "
-            f"over the ground to fix one."
+            f"over the ground to fix one." + saved_note
         )
+
+    def _take_contacts(self, network, source_ndx, excluded, lines_ndx):
+        """A network made the one the section draws."""
+
+        self.contacts = network
+        self.contacts_source = (source_ndx, tuple(sorted(excluded)), lines_ndx)
+        self.show_contacts_action.setEnabled(True)
+        self.show_contacts_action.setChecked(True)
+        self._redraw_contacts()
+
+    def _contacts_key(self, source_ndx, excluded, lines_ndx):
+        """
+        What a reading depends on, and the file it is kept in: `(key, path or None)`.
+
+        Every input, by its file and when that file last changed: the polygons,
+        the typed lines, the DEM. The units left out, the projection and the
+        area the session clipped the layers to. And the rules -- the lever
+        floor, the snap, the window lengths -- so that a reading made under
+        other ones is not mistaken for this one; `FORMAT_VERSION` covers what
+        these numbers do not.
+
+        Passed through JSON once, so that it compares equal to the copy the
+        file holds: a tuple here would be a list there.
+        """
+
+        import hashlib
+
+        from gsurf.contacts import MIN_LEVER, SNAP
+        from gsurf.traces import DEFAULT_SWEEP
+
+        def layer(ndx):
+            if ndx is None:
+                return None
+
+            source = self.session.overlay.sources[ndx]
+
+            return [*file_stamp(source.path), source.layer or "", source.category_field or ""]
+
+        key = json.loads(json.dumps(dict(
+            polygons=layer(source_ndx),
+            excluded=sorted(str(v) for v in excluded),
+            lines=layer(lines_ndx),
+            dem=file_stamp(self.session.dem.path),
+            crs=self.session.crs.to_wkt(),
+            bounds=list(self.session.bounds),
+            min_lever=MIN_LEVER,
+            snap=SNAP,
+            sweep=list(DEFAULT_SWEEP),
+        )))
+
+        if self.contacts_cache is None:
+            return key, None
+
+        name = hashlib.sha1(json.dumps(key, sort_keys=True).encode()).hexdigest()
+
+        return key, Path(self.contacts_cache) / f"{name}.npz"
+
+    def _remember_last_contacts(self, source_ndx, excluded, lines_ndx):
+        """Which reading to put back when the tool next opens."""
+
+        if self.contacts_store is None:
+            return
+
+        def layer(ndx):
+            if ndx is None:
+                return None
+
+            source = self.session.overlay.sources[ndx]
+
+            return [str(Path(source.path).resolve()), source.layer or "",
+                    source.category_field or ""]
+
+        self.contacts_store.setValue(LAST_CONTACTS_KEY, json.dumps(dict(
+            polygons=layer(source_ndx),
+            excluded=sorted(str(v) for v in excluded),
+            lines=layer(lines_ndx),
+        )))
+
+    def reload_contacts(self):
+        """
+        The last reading put back, if this session has its layers. True if it was.
+
+        Only from the cache, never by reading: opening the tool must not start
+        ten seconds of work nobody asked for this time. Silent when the layers
+        are not open, or anything they were read from has changed -- the menu
+        entry is still there, and says what it will do.
+        """
+
+        if self.contacts_store is None or self.contacts_cache is None:
+            return False
+
+        try:
+            last = json.loads(self.contacts_store.value(LAST_CONTACTS_KEY, "") or "{}")
+        except (TypeError, ValueError):
+            return False
+
+        def find(wanted, role):
+            if not wanted:
+                return None
+
+            for ndx, source in enumerate(self.session.overlay.sources):
+                here = [str(Path(source.path).resolve()), source.layer or "",
+                        source.category_field or ""]
+
+                if source.role == role and here == wanted:
+                    return ndx
+
+            return -1
+
+        source_ndx = find(last.get("polygons"), "polygons")
+        lines_ndx = find(last.get("lines"), "lines")
+
+        if source_ndx in (None, -1) or lines_ndx == -1:
+            return False
+
+        from gsurf.contacts import load_network
+
+        excluded = last.get("excluded") or []
+        key, kept_at = self._contacts_key(source_ndx, excluded, lines_ndx)
+
+        lines = line_column = None
+
+        if lines_ndx is not None:
+            lines = self.session.overlay.sources[lines_ndx].frame
+            line_column = "_gsurf_category"
+
+        try:
+            network = load_network(kept_at, key, lines, line_column)
+        except Exception:       # noqa: BLE001 -- a convenience; never stop the tool opening
+            network = None
+
+        if network is None:
+            return False
+
+        self._take_contacts(network, source_ndx, excluded, lines_ndx)
+
+        return True
 
     def _show_contacts(self, shown):
         self.contacts_shown = bool(shown)
@@ -3905,9 +4083,11 @@ class ProfilesWindow(QtWidgets.QMainWindow):
         self.reach_lines.set_data(path[:, 0], path[:, 1])
 
     def _draw_bundle_outline(self, geoprofiles):
-        """The other profiles on the map, as one path broken by NaN."""
+        """The other profiles on the map, as one path broken by NaN, and their numbers."""
 
         lines = geoprofiles.profilers.lines
+
+        self._draw_profile_numbers(lines)
 
         if len(lines) < 2:
             self.bundle_lines.set_data([], [])
@@ -3921,6 +4101,49 @@ class ProfilesWindow(QtWidgets.QMainWindow):
             path[ndx * 3 + 1] = coords[-1, :2]
 
         self.bundle_lines.set_data(path[:, 0], path[:, 1])
+
+    def _draw_profile_numbers(self, lines):
+        """
+        Each profile's number at the start of its line, as its panel is numbered.
+
+        Panel `n` is `lines[n - 1]`, in the order the bundle hands them over --
+        which reversing the section turns round, and the numbers go with it.
+        At the start because that is where the panel's distances begin, and
+        just beyond it, backed off along the line, so that the number does not
+        sit on the handle that grabs the trace or on the dot that marks which
+        end it starts from.
+        """
+
+        axes = self.map_view.axes
+
+        while len(self.profile_numbers) < len(lines):
+            self.profile_numbers.append(self.map_view.add_animated(
+                axes.annotate(
+                    "", xy=(0.0, 0.0), xytext=(0.0, 0.0), textcoords="offset points",
+                    ha="center", va="center", fontsize=8, color="crimson",
+                    fontweight="bold", zorder=9, annotation_clip=True,
+                    bbox=dict(boxstyle="round,pad=0.15", facecolor="white",
+                              edgecolor="none", alpha=0.8),
+                )
+            ))
+
+        for ndx, label in enumerate(self.profile_numbers):
+            if ndx >= len(lines):
+                label.set_visible(False)
+                continue
+
+            coords = lines[ndx].coords
+            (x0, y0), (x1, y1) = coords[0, :2], coords[-1, :2]
+            length = math.hypot(x1 - x0, y1 - y0) or 1.0
+
+            # The map keeps an equal aspect, so a direction in metres is the
+            # same direction on screen and the offset can be given in points.
+            back = PROFILE_NUMBER_OFFSET_PT / length
+
+            label.set_text(str(ndx + 1))
+            label.xy = (float(x0), float(y0))
+            label.xyann = (-(x1 - x0) * back, -(y1 - y0) * back)
+            label.set_visible(True)
 
     def _report(self, geoprofiles, count, compute_s, draw_s):
         crossings = 0
@@ -4068,6 +4291,38 @@ def _dock_style():
         markersize=6,
         segment_scale_factor=20.0,
     )
+
+
+def file_stamp(path):
+    """A file as a key: where it is, when it last changed, how big it is."""
+
+    path = Path(path)
+
+    try:
+        stat = path.stat()
+    except OSError:
+        return [str(path), None, None]
+
+    return [str(path.resolve()), stat.st_mtime_ns, stat.st_size]
+
+
+def contacts_cache_dir():
+    """
+    Where contact readings are kept, or None where nothing should be written.
+
+    The user's cache and not the settings: a reading is megabytes of arrays,
+    and losing it costs ten seconds and nothing else. None off-screen, as
+    `windows.settings_for` is, so the checks never find a real run's reading.
+    """
+
+    if os.environ.get("QT_QPA_PLATFORM") == "offscreen":
+        return None
+
+    base = QtCore.QStandardPaths.writableLocation(
+        QtCore.QStandardPaths.StandardLocation.GenericCacheLocation
+    )
+
+    return Path(base) / "gSurf" / "contacts" if base else None
 
 
 def section_azimuth(start, end):

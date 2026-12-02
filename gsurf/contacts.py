@@ -58,6 +58,7 @@ from __future__ import annotations
 import json
 from collections import defaultdict
 from dataclasses import dataclass, field, replace
+from pathlib import Path
 from time import perf_counter
 
 import numpy as np
@@ -774,3 +775,200 @@ class ContactNetwork:
                 ))
 
         return out
+
+
+# -- a reading kept on disk ------------------------------------------------
+
+# Bumped whenever what a reading means changes -- the gate, the sweep, the way
+# the lengths are combined -- so that a file written under the old rules is
+# read again rather than believed. The inputs are in the key; the rules are this.
+FORMAT_VERSION = 1
+
+# The columns of one `TraceSpans` that are arrays over its window positions,
+# with the dtype each is written as. Everything a span is, apart from the gate
+# (one per network) and three scalars, which go in the header.
+SPAN_ARRAYS = (
+    ("progressive", float), ("part", int), ("counts", int),
+    ("dip_directions", float), ("dips", float), ("centroids", float),
+    ("singular_values", float), ("rms", float), ("determined", bool), ("held", bool),
+)
+
+
+def save_network(network, path, key):
+    """
+    Writes a read network to `path`, stamped with the `key` of what it was read from.
+
+    **Arrays and JSON, never a pickle.** A pickle read back is code run, and a
+    cache directory is a place other things write to; an `.npz` loaded with
+    `allow_pickle=False` can only ever be numbers. So the geometry goes as
+    coordinates with offsets, every `TraceSpans` of every contact is laid end
+    to end in one array per column, and what is not an array -- the units, the
+    line types, the gate, the key -- is one JSON header.
+
+    The typed lines are not written: they are a layer the session has open,
+    and `load_network` is handed them again rather than keeping a copy that
+    could disagree with the file they came from.
+
+    Written to a temporary name and moved into place, so that a run killed
+    half-way leaves the old file or none, never a truncated one that a later
+    run would find, fail to read, and have to explain.
+    """
+
+    import dataclasses
+    import os
+
+    coords, path_offsets = [], [0]
+    grids, codes, lengths, grid_offsets = [], [], [], [0]
+    columns = {name: [] for name, _ in SPAN_ARRAYS}
+    span_offsets = [0]
+    contacts, spans = [], []
+
+    for number, contact in enumerate(network.contacts):
+        xy = np.asarray(contact.path.coords, dtype=float)[:, :2]
+        coords.append(xy)
+        path_offsets.append(path_offsets[-1] + len(xy))
+
+        reading = contact.reading
+        contacts.append(dict(
+            units=list(contact.units),
+            kinds=contact.kinds,
+            outcome=None if reading is None else reading.outcome,
+            step=None if reading is None else reading.step,
+        ))
+
+        if reading is None:
+            grid_offsets.append(grid_offsets[-1])
+            continue
+
+        grids.append(np.asarray(reading.grid, dtype=float))
+        codes.append(np.asarray(reading.codes, dtype=int))
+        lengths.append(np.asarray(reading.lengths, dtype=float))
+        grid_offsets.append(grid_offsets[-1] + len(reading.grid))
+
+        for length, span in sorted(reading.swept.items()):
+            for name, _ in SPAN_ARRAYS:
+                columns[name].append(np.asarray(getattr(span, name)))
+
+            span_offsets.append(span_offsets[-1] + len(span))
+            spans.append(dict(
+                contact=number, length=float(length), step=float(span.step),
+                trace_length=float(span.trace_length), refusals=span.refusals,
+            ))
+
+    def joined(parts, dtype, shape=()):
+        parts = [part for part in parts if len(part)]
+        if not parts:
+            return np.zeros((0,) + shape, dtype=dtype)
+        return np.concatenate(parts).astype(dtype)
+
+    header = dict(
+        version=FORMAT_VERSION,
+        key=key,
+        gate=dataclasses.asdict(network.gate),
+        sigma=network.sigma,
+        seconds=network.seconds,
+        excluded=list(network.excluded),
+        contacts=contacts,
+        spans=spans,
+    )
+
+    arrays = dict(
+        header=np.array(json.dumps(header)),
+        coords=joined(coords, float, (2,)),
+        path_offsets=np.asarray(path_offsets, dtype=np.int64),
+        grids=joined(grids, float),
+        codes=joined(codes, int),
+        lengths=joined(lengths, float),
+        grid_offsets=np.asarray(grid_offsets, dtype=np.int64),
+        span_offsets=np.asarray(span_offsets, dtype=np.int64),
+    )
+
+    for name, dtype in SPAN_ARRAYS:
+        shape = (3,) if name in ("centroids", "singular_values") else ()
+        arrays[f"span_{name}"] = joined(columns[name], dtype, shape)
+
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    partial = path.with_name(path.name + ".partial")
+
+    with open(partial, "wb") as out:
+        np.savez_compressed(out, **arrays)
+
+    os.replace(partial, path)
+
+
+def load_network(path, key, lines=None, line_column=None):
+    """
+    The network kept at `path`, or None unless it was read from exactly `key`.
+
+    None and not an error for every way of not matching -- no file, another
+    format version, other inputs, a file that does not parse -- because each of
+    them means the same thing to the caller: read the contacts again.
+    """
+
+    import shapely
+
+    from .traces import TraceGate, TraceSpans
+
+    path = Path(path)
+
+    if not path.is_file():
+        return None
+
+    try:
+        with np.load(path, allow_pickle=False) as data:
+            header = json.loads(str(data["header"]))
+
+            if header.get("version") != FORMAT_VERSION or header.get("key") != key:
+                return None
+
+            arrays = {name: data[name] for name in data.files if name != "header"}
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+    gate = TraceGate(**header["gate"])
+    coords, path_offsets = arrays["coords"], arrays["path_offsets"]
+    grid_offsets, span_offsets = arrays["grid_offsets"], arrays["span_offsets"]
+
+    swept = [dict() for _ in header["contacts"]]
+
+    for index, span in enumerate(header["spans"]):
+        lo, hi = int(span_offsets[index]), int(span_offsets[index + 1])
+        columns = {name: arrays[f"span_{name}"][lo:hi].copy() for name, _ in SPAN_ARRAYS}
+
+        swept[span["contact"]][span["length"]] = TraceSpans(
+            **columns,
+            length=span["length"],
+            step=span["step"],
+            trace_length=span["trace_length"],
+            gate=gate,
+            refusals=span["refusals"],
+        )
+
+    contacts = []
+
+    for number, entry in enumerate(header["contacts"]):
+        lo, hi = int(path_offsets[number]), int(path_offsets[number + 1])
+        contact = Contact(
+            units=tuple(entry["units"]),
+            path=shapely.LineString(coords[lo:hi]),
+            kinds=entry["kinds"],
+        )
+
+        if entry["outcome"] is not None:
+            g0, g1 = int(grid_offsets[number]), int(grid_offsets[number + 1])
+            contact.reading = ContactReading(
+                swept=swept[number],
+                outcome=entry["outcome"],
+                step=entry["step"],
+                grid=arrays["grids"][g0:g1].copy(),
+                codes=arrays["codes"][g0:g1].copy(),
+                lengths=arrays["lengths"][g0:g1].copy(),
+            )
+
+        contacts.append(contact)
+
+    return ContactNetwork(
+        contacts, gate, sigma=header["sigma"], seconds=header["seconds"],
+        excluded=header["excluded"], lines=lines, line_column=line_column,
+    )
